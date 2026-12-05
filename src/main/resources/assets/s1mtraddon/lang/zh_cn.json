@@ -104,6 +104,8 @@
 	"item.s1mtraddon.ante_composite_builder": "ANTE 复合构建器",
 	"gui.s1mtr.config.composite_preview_style": "方块预览样式 (0=默认, 1=统一平面图标)：",
 	"gui.s1mtr.config.composite_preview_style.tooltip": "复合构建编辑器方块网格的显示方式。0 = 默认(原 S1 复合构建器为立体方块,ANTE 复合构建器为平面物品图标);1 = 两者都强制使用平面物品图标。",
+	"gui.s1mtr.config.train_culling": "列车剔除",
+	"gui.s1mtr.config.train_culling.tooltip": "开启后对视野外的列车进行遮挡剔除,可减少 GPU 渲染负载。",
 	"block.s1mtraddon.multi_direction_node": "万向节点",
 	"gui.s1mtr.multi_direction_node.title": "万向节点设置",
 	"gui.s1mtr.multi_direction_node.direction": "方向角(度)：",

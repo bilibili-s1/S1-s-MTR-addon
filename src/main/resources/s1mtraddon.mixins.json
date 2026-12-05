@@ -22,7 +22,9 @@
 		"client.RailModifierScreenMixin",
 		"client.RailStyleSelectorScreenMixin",
 		"client.SavedRailScreenBaseMixin",
-		"client.WidgetMapMixin"
+		"client.WidgetMapMixin",
+		"client.VehicleRenderCullMixin",
+		"client.DynamicVehicleModelCullMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

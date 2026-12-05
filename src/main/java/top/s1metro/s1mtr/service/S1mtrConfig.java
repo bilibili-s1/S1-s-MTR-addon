@@ -30,6 +30,9 @@ public final class S1mtrConfig {
 	 */
 	public int compositePreviewStyle = 0;
 
+	/** 实时列车剔除:开启后对视野外的列车进行遮挡剔除,减少 GPU 渲染负载。默认开启。 */
+	public boolean trainCullingEnabled = true;
+
 	private static final S1mtrConfig INSTANCE = new S1mtrConfig();
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
@@ -54,6 +57,7 @@ public final class S1mtrConfig {
 				INSTANCE.autoConnectorMaxSpeed = clampInt(parsed.autoConnectorMaxSpeed, 1, 1000, 80);
 				INSTANCE.placementPerTick = clampInt(parsed.placementPerTick, 1, 1024, 256);
 				INSTANCE.compositePreviewStyle = clampInt(parsed.compositePreviewStyle, 0, 1, 0);
+				INSTANCE.trainCullingEnabled = parsed.trainCullingEnabled;
 			}
 		} catch (Exception e) {
 			top.s1metro.s1mtr.S1mtraddon.LOGGER.warn("无法读取 s1mtr 配置,使用默认值: {}", e.getMessage());
@@ -85,6 +89,11 @@ public final class S1mtrConfig {
 	/** 复合构建编辑器的方块预览样式:0 = 平面物品图标,1 = 立体方块(ANTE 风格)。 */
 	public static int compositePreviewStyle() {
 		return clampInt(INSTANCE.compositePreviewStyle, 0, 1, 0);
+	}
+
+	/** 实时列车剔除是否开启。 */
+	public static boolean trainCullingEnabled() {
+		return INSTANCE.trainCullingEnabled;
 	}
 
 	private static int clampInt(int value, int min, int max, int fallback) {
