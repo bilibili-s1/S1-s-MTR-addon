@@ -56,6 +56,15 @@ public final class TrainCullingService {
 	/** 本帧剔除判定缓存（key = carKey，value = [是否剔除(1/0), 帧号]）；MTR 双渲染路径共享，避免重复累计帧数。 */
 	private final Map<Long, int[]> cullDecisions = new HashMap<>();
 
+	/**
+	 * part / bogie 级遮挡帧数（key = 复合 key，value = [连续全遮挡帧数, 最后更新帧号]）。
+	 * 4 档时每个部件、转向架独立累计 5 tick，与车厢级计数互不干扰。
+	 */
+	private final Map<Long, int[]> subPartOcclusion = new HashMap<>();
+
+	/** 本帧 part 序号，由 DynamicVehicleModelCullMixin 每渲染一个部件递增，作为 part 复合 key 低位。 */
+	private int framePartIndex = 0;
+
 	/** 每节车厢最近一次渲染时的锚点（渲染锚点向上2格），key = vehicleId*65536+carNumber，value = [x,y,z,最后更新帧号]。 */
 	private final Map<Long, double[]> carAnchors = new HashMap<>();
 
@@ -75,6 +84,9 @@ public final class TrainCullingService {
 
 	/** 本帧判定为剔除的车厢数。 */
 	private int frameCarsCulled = 0;
+
+	/** 本帧判定为剔除的 part / bogie 数（4 档）。 */
+	private int frameSubPartsCulled = 0;
 
 	/* ===== 冻结射线（/s1ray freeze / clean） ===== */
 
@@ -125,11 +137,14 @@ public final class TrainCullingService {
 		frameId++;
 		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
 		cullDecisions.values().removeIf(state -> frameId - state[1] > 2);
+		subPartOcclusion.values().removeIf(state -> frameId - state[1] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
+		framePartIndex = 0;
 		frameComponentsTotal = 0;
 		frameComponentsRendered = 0;
 		frameTriangles = 0;
 		frameCarsCulled = 0;
+		frameSubPartsCulled = 0;
 	}
 
 	/** 统计一个进入渲染的列车组件。 */
@@ -157,6 +172,7 @@ public final class TrainCullingService {
 	/** 获取本帧渲染统计文本，供 F3 显示。 */
 	public String s1mtr$getRenderStatsText() {
 		return "S1MTR cars culled: " + frameCarsCulled
+				+ " / subparts culled: " + frameSubPartsCulled
 				+ " / parts: " + frameComponentsRendered + "/" + frameComponentsTotal
 				+ " / triangles: " + frameTriangles;
 	}
@@ -176,6 +192,99 @@ public final class TrainCullingService {
 		}
 		state[0]++;
 		return state[0] >= OCCLUSION_DELAY_TICKS;
+	}
+
+	/* ===== 4 档 part / bogie 级独立剔除 ===== */
+
+	/**
+	 * 取下一个 part 序号（每个 ModelPropertiesPart 渲染时调用一次）。
+	 * 序号仅在一帧内有效，用于构造 part 级复合 key。
+	 */
+	public int s1mtr$nextPartIndex() {
+		return framePartIndex++;
+	}
+
+	/** 复位 part 序号（帧清理时调用；clear 已复位，此口供 mixin 显式对齐）。 */
+	public void s1mtr$resetPartIndex() {
+		framePartIndex = 0;
+	}
+
+	/**
+	 * part / bogie 独立延迟判定：连续全遮挡达到 {@link #OCCLUSION_DELAY_TICKS} 帧才剔除。
+	 * 与车厢级 shouldCull 分开计数，避免 part 判定污染车厢判定。
+	 *
+	 * @param key      部件唯一 key（carKey 与 part/bogie 序号组合）
+	 * @param visible  该部件检查点是否可见
+	 * @return true 表示本帧应剔除该部件
+	 */
+	public boolean s1mtr$shouldCullSubPart(long key, boolean visible) {
+		int[] state = subPartOcclusion.computeIfAbsent(key, k -> new int[2]);
+		state[1] = frameId;
+		if (visible) {
+			state[0] = 0;
+			return false;
+		}
+		state[0]++;
+		boolean cull = state[0] >= OCCLUSION_DELAY_TICKS;
+		if (cull) {
+			frameSubPartsCulled++;
+		}
+		return cull;
+	}
+
+	/** 统计一个 4 档 part 剔除（在 mixin 判定剔除时调用，与 shouldCullSubPart 二选一）。 */
+	public void s1mtr$countSubPartCulled() {
+		frameSubPartsCulled++;
+	}
+
+	/**
+	 * 计算 part 包围盒中心的世界坐标。
+	 * <p>
+	 * MTR 渲染链：先以车厢锚点平移，再绕 Y(yaw+π) → X(pitch+π) → Z(roll) 旋转，
+	 * 最后按 part 局部 (x,y,z) 平移。partDetails.box 已烘焙局部偏移，其中心即
+	 * 车厢局部坐标下的部件中心。此处用 head/tail 还原车厢水平朝向（yaw），
+	 * 忽略通常很小的 pitch/roll，把局部中心旋转到世界。
+	 *
+	 * @param boxCenter 部件包围盒中心（车厢局部坐标，已含 addBox 烘焙的偏移）
+	 * @param anchorX   车厢渲染锚点世界 X（initialTranslateX，未加 2Y）
+	 * @param anchorY   车厢渲染锚点世界 Y（initialTranslateY，未加 2Y）
+	 * @param anchorZ   车厢渲染锚点世界 Z（initialTranslateZ，未加 2Y）
+	 * @param head      车厢头部 bogie 世界坐标
+	 * @param tail      车厢尾部 bogie 世界坐标
+	 * @return 世界坐标 {x, y, z}
+	 */
+	public static double[] s1mtr$partWorldCenter(
+			double[] boxCenter, double anchorX, double anchorY, double anchorZ,
+			Vector head, Vector tail
+	) {
+		if (boxCenter == null || head == null || tail == null) {
+			return null;
+		}
+		double dx = tail.x() - head.x();
+		double dz = tail.z() - head.z();
+		double len = Math.sqrt(dx * dx + dz * dz);
+		if (len <= 0.0) {
+			return null;
+		}
+		// 车厢前向单位向量 (fx, fz)；水平右向 = (-fz, fx)
+		double fx = dx / len;
+		double fz = dz / len;
+		// MTR rotateY(yaw+π) 后：局部 +Z → 车厢前向，局部 +X → 右向(符号由 flipped 处理，取绝对值定位即可)。
+		// 局部中心 (lx, ly, lz) → 世界 = 车厢锚点 + 右向*lx + up*ly + 前向*lz
+		double wx = anchorX + boxCenter[0] * (-fz) + boxCenter[2] * fx;
+		double wz = anchorZ + boxCenter[0] * fx + boxCenter[2] * fz;
+		return new double[]{wx, anchorY + boxCenter[1], wz};
+	}
+
+	/**
+	 * 判断单个 part / bogie 检查点是否可见：视锥体与遮挡用同一个点，
+	 * 与车厢级 isCarVisible 完全同口径，避免高等级下视锥体与遮挡判定不一致
+	 * 导致列车在眼前凭空消失。
+	 */
+	public static boolean s1mtr$isSubPartVisible(
+			MinecraftClient client, Camera camera, Vec3d camPos, double x, double y, double z
+	) {
+		return s1mtr$pointVisible(client, camera, camPos, x, y, z);
 	}
 
 	/**

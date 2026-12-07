@@ -7,6 +7,7 @@ import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectDoubleImmutablePair;
 import org.mtr.mapping.holder.Box;
 import org.mtr.mapping.holder.Identifier;
+import org.mtr.mapping.holder.Vector3d;
 import org.mtr.mod.data.VehicleExtension;
 import org.mtr.mod.render.StoredMatrixTransformations;
 import org.mtr.mod.resource.ModelPropertiesPart;
@@ -50,8 +51,9 @@ public abstract class DynamicVehicleModelCullMixin {
 
 		// 缓存真实渲染锚点（向上2格），供 /s1ray freeze 使用；不依赖剔除开关
 		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
-		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
+		double rawY = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY();
 		double cz = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
+		double cy = rawY + 2.0;
 		TrainCullingService.get().s1mtr$cacheCarAnchor(vehicle.getId(), carNumber, cx, cy, cz);
 
 		if (!S1mtrConfig.trainCullingEnabled()) {
@@ -67,20 +69,56 @@ public abstract class DynamicVehicleModelCullMixin {
 		if (camera == null) {
 			return;
 		}
-
 		Vec3d camPos = camera.getPos();
 
 		TrainCullingService.CarGeometry geometry = TrainCullingService.s1mtr$getCarGeometry(vehicle, carNumber);
 		int precision = S1mtrConfig.trainCullingPrecision();
-
-		// 统一判定：与优化渲染路径（VehicleResource.queue）共享同一帧缓存，避免 5 tick 计数翻倍
 		long carKey = vehicle.getId() * 65536L + carNumber;
-		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
-				cx, cy, cz, precision,
-				geometry == null ? 0.0 : geometry.length,
-				geometry == null ? 0.0 : geometry.width,
-				geometry == null ? null : geometry.head,
-				geometry == null ? null : geometry.tail)) {
+
+		boolean cull;
+		if (precision >= 4 && geometry != null) {
+			// 4 档：part 级独立剔除。遍历本 ModelPropertiesPart 的每个 PartDetails，
+			// 取包围盒中心（车厢局部坐标）按车厢朝向旋转到世界，作为该 part 的检查点。
+			// 视锥体与遮挡用同一个点（s1mtr$isSubPartVisible），避免高等级下判定口径不一致。
+			int partIndex = TrainCullingService.get().s1mtr$nextPartIndex();
+			long partKey = carKey * 65536L + partIndex;
+			boolean anyVisible = false;
+			ObjectArrayList<?> details = ((ModelPropertiesPartAccessor) (Object) this).s1mtr$getPartDetailsList();
+			if (details != null) {
+				for (Object raw : details) {
+					Box box;
+					try {
+						box = ((PartDetailsAccessor) raw).s1mtr$getBox();
+					} catch (Throwable ignored) {
+						continue;
+					}
+					if (box == null || box.isNaN()) {
+						continue;
+					}
+					Vector3d center = box.getCenter();
+					double[] world = TrainCullingService.s1mtr$partWorldCenter(
+							new double[]{center.getXMapped(), center.getYMapped(), center.getZMapped()},
+							cx, rawY, cz, geometry.head, geometry.tail
+					);
+					if (world != null && TrainCullingService.s1mtr$isSubPartVisible(
+							client, camera, camPos, world[0], world[1], world[2])) {
+						anyVisible = true;
+						break;
+					}
+				}
+			}
+			cull = TrainCullingService.get().s1mtr$shouldCullSubPart(partKey, anyVisible);
+		} else {
+			// 1-3 档：车厢级判定，两条渲染路径共享帧缓存
+			cull = TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
+					cx, cy, cz, precision,
+					geometry == null ? 0.0 : geometry.length,
+					geometry == null ? 0.0 : geometry.width,
+					geometry == null ? null : geometry.head,
+					geometry == null ? null : geometry.tail);
+		}
+
+		if (cull) {
 			TrainCullingService.get().s1mtr$countCancelledComponent();
 			ci.cancel();
 		}

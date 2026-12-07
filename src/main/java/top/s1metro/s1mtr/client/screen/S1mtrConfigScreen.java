@@ -171,6 +171,9 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.train_culling.tooltip");
 		} else if (inRect(mouseX, mouseY, trainCullingPrecisionLabelX, trainCullingPrecisionLabelY, trainCullingPrecisionLabelW, trainCullingPrecisionLabelH)) {
 			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.train_culling_precision.tooltip");
+			if (S1mtrConfig.trainCullingPrecision() >= 4) {
+				hoveredTooltip = TextHelper.literal(hoveredTooltip.getString() + "\n" + TextHelper.translatable("gui.s1mtr.config.train_culling_precision.tier4").getString());
+			}
 		}
 
 		super.render(graphicsHolder, mouseX, mouseY, delta);
@@ -181,22 +184,30 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 	}
 
 	private void drawTooltip(GraphicsHolder graphicsHolder, MutableText text, int mouseX, int mouseY) {
-		final String raw = text.getString();
+		final String[] lines = text.getString().split("\\n");
 		final int padding = 4;
 		final int lineHeight = 12;
 		final int maxWidth = 240;
-		final int textWidth = Math.min(maxWidth, raw.length() * 7 + padding * 2);
+		int widest = 0;
+		for (String line : lines) {
+			widest = Math.max(widest, line.length() * 7);
+		}
+		final int textWidth = Math.min(maxWidth, widest + padding * 2);
+		final int boxH = lineHeight * lines.length + padding * 2;
 		final int boxX = Math.min(mouseX + 12, width - textWidth - 4);
-		final int boxY = Math.min(mouseY + 12, height - lineHeight - padding * 2 - 4);
+		final int boxY = Math.min(mouseY + 12, height - boxH - 4);
 
 		final GuiDrawing guiDrawing = new GuiDrawing(graphicsHolder);
 		guiDrawing.beginDrawingRectangle();
-		guiDrawing.drawRectangle(boxX, boxY, boxX + textWidth, boxY + lineHeight + padding * 2, 0xF0202028);
+		guiDrawing.drawRectangle(boxX, boxY, boxX + textWidth, boxY + boxH, 0xF0202028);
 		guiDrawing.drawRectangle(boxX, boxY, boxX + textWidth, boxY + 1, 0xFF808090);
-		guiDrawing.drawRectangle(boxX, boxY + lineHeight + padding * 2 - 1, boxX + textWidth, boxY + lineHeight + padding * 2, 0xFF808090);
+		guiDrawing.drawRectangle(boxX, boxY + boxH - 1, boxX + textWidth, boxY + boxH, 0xFF808090);
 		guiDrawing.finishDrawingRectangle();
 
-		graphicsHolder.drawText(text, boxX + padding, boxY + padding, 0xFFFFFF, false, GraphicsHolder.getDefaultLight());
+		for (int i = 0; i < lines.length; i++) {
+			graphicsHolder.drawText(TextHelper.literal(lines[i]), boxX + padding, boxY + padding + i * lineHeight,
+					0xFFFFFF, false, GraphicsHolder.getDefaultLight());
+		}
 	}
 
 	private static boolean inRect(int mx, int my, int x, int y, int w, int h) {
