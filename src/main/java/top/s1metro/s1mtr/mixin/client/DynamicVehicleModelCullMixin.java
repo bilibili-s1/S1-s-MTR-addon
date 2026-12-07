@@ -39,14 +39,21 @@ public abstract class DynamicVehicleModelCullMixin {
 			boolean fromResourcePackCreator,
 			CallbackInfo ci
 	) {
-		// 始终注册车辆供 /getcarpos 和 /s1ray freeze 查询（不依赖剔除是否开启）
+		// 始终注册车辆，供 /getcarpos 与 /s1ray freeze 查询（不依赖剔除是否开启）
 		TrainCullingService.get().s1mtr$registerRenderedVehicle(vehicle);
 
-		if (!S1mtrConfig.trainCullingEnabled()) {
+		// 非默认偏移的部件不代表车厢锚点，不参与缓存与剔除
+		if (!storedMatrixTransformations.useDefaultOffset) {
 			return;
 		}
 
-		if (!storedMatrixTransformations.useDefaultOffset) {
+		// 缓存真实渲染锚点（向上2格），供 /s1ray freeze 使用；不依赖剔除开关
+		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
+		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
+		double cz = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
+		TrainCullingService.get().s1mtr$cacheCarAnchor(vehicle.getId(), carNumber, cx, cy, cz);
+
+		if (!S1mtrConfig.trainCullingEnabled()) {
 			return;
 		}
 
@@ -61,11 +68,6 @@ public abstract class DynamicVehicleModelCullMixin {
 		}
 
 		Vec3d camPos = camera.getPos();
-
-		// 车厢中心位置（来自 StoredMatrixTransformations），计算原点向上 2 个方块
-		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
-		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
-		double cz = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
 
 		// 从 MTR 内部位置算法获取该车厢的头尾 bogie 位置、车厢长度和宽度
 		Vector headPos = null;

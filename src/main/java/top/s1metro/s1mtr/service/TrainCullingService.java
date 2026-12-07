@@ -29,8 +29,8 @@ import java.util.Set;
  * <p>
  * 档位定义：
  * <ul>
- *   <li>1档：仅计算原点（中心+Y偏移2）朝摄像机发射一根射线</li>
- *   <li>2档：额外检查头部和尾部 bogie 位置</li>
+ *   <li>1档：渲染锚点向上2格（计算原点）朝摄像机发射一根射线</li>
+ *   <li>2档：在计算原点高度平面上，额外检查头部和尾部 bogie 的水平位置</li>
  *   <li>3档：头部和尾部各取模型四个角上的4个点（共8个角点）</li>
  *   <li>4档：在3档8个角点之外，模型中均匀额外再取8个检查点，用于中央开孔墙剔除</li>
  * </ul>
@@ -56,6 +56,9 @@ public final class TrainCullingService {
 
 	/** 车厢遮挡状态（key = vehicleId*65536+carNumber，value = [连续全遮挡帧数, 最后更新帧号]）。 */
 	private final Map<Long, int[]> occlusionFrames = new HashMap<>();
+
+	/** 每节车厢最近一次渲染时的锚点（渲染锚点向上2格），key = vehicleId*65536+carNumber，value = [x,y,z,最后更新帧号]。 */
+	private final Map<Long, double[]> carAnchors = new HashMap<>();
 
 	/** 帧计数，用于清理已经消失车厢的遮挡状态。 */
 	private int frameId = 0;
@@ -93,11 +96,22 @@ public final class TrainCullingService {
 		return renderedVehicles;
 	}
 
-	/** 每帧开始时清空渲染缓存，并清理已消失车厢的遮挡状态（超过 2 帧未更新）。 */
+	/** 渲染时记录车厢真实锚点（渲染锚点向上2格），供 freeze 使用。 */
+	public void s1mtr$cacheCarAnchor(long vehicleId, int carNumber, double x, double y, double z) {
+		carAnchors.put(vehicleId * 65536L + carNumber, new double[]{x, y, z, frameId});
+	}
+
+	/** 读取车厢缓存锚点；未渲染过则返回 null。 */
+	public double[] s1mtr$getCarAnchor(long vehicleId, int carNumber) {
+		return carAnchors.get(vehicleId * 65536L + carNumber);
+	}
+
+	/** 每帧开始时清空渲染缓存，并清理已消失车厢的遮挡状态与锚点（超过 60 帧未更新）。 */
 	public void clear() {
 		renderedVehicles.clear();
 		frameId++;
 		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
+		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
 	}
 
 	/**
@@ -157,9 +171,19 @@ public final class TrainCullingService {
 						continue;
 					}
 
-					double cx = (headPos.x() + tailPos.x()) / 2.0;
-					double cy = (headPos.y() + tailPos.y()) / 2.0 + 2.0;
-					double cz = (headPos.z() + tailPos.z()) / 2.0;
+					// 优先用渲染 mixin 缓存的真实渲染锚点（向上2格），保证与剔除计算完全一致；
+					// 未渲染过的车厢 fallback 到 bogie 中点 +2
+					double[] cachedAnchor = s1mtr$getCarAnchor(vehicle.getId(), i);
+					double cx, cy, cz;
+					if (cachedAnchor != null) {
+						cx = cachedAnchor[0];
+						cy = cachedAnchor[1];
+						cz = cachedAnchor[2];
+					} else {
+						cx = (headPos.x() + tailPos.x()) / 2.0;
+						cy = (headPos.y() + tailPos.y()) / 2.0 + 2.0;
+						cz = (headPos.z() + tailPos.z()) / 2.0;
+					}
 					// 复制向量值作为快照，避免 MTR 后续帧复用对象导致几何漂移
 					Vector head = new Vector(headPos.x(), headPos.y(), headPos.z());
 					Vector tail = new Vector(tailPos.x(), tailPos.y(), tailPos.z());
@@ -375,8 +399,9 @@ public final class TrainCullingService {
 		checkPoints.add(new double[]{cx, cy, cz}); // 1档：计算原点（中心 + Y偏移2）
 
 		if (precision >= 2 && headPos != null && tailPos != null) {
-			checkPoints.add(new double[]{headPos.x(), headPos.y(), headPos.z()});
-			checkPoints.add(new double[]{tailPos.x(), tailPos.y(), tailPos.z()});
+			// 头尾点落在渲染锚点向上2格的水平面上（cy），水平位置取 bogie 头尾
+			checkPoints.add(new double[]{headPos.x(), cy, headPos.z()});
+			checkPoints.add(new double[]{tailPos.x(), cy, tailPos.z()});
 		}
 
 		if (precision >= 3 && headPos != null && tailPos != null) {
