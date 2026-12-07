@@ -3,11 +3,8 @@ package top.s1metro.s1mtr.mixin.client;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.Camera;
 import net.minecraft.util.math.Vec3d;
-import org.mtr.core.data.VehicleCar;
-import org.mtr.core.tool.Vector;
 import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectDoubleImmutablePair;
-import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectObjectImmutablePair;
 import org.mtr.mapping.holder.Box;
 import org.mtr.mapping.holder.Identifier;
 import org.mtr.mod.data.VehicleExtension;
@@ -73,37 +70,17 @@ public abstract class DynamicVehicleModelCullMixin {
 
 		Vec3d camPos = camera.getPos();
 
-		// 从 MTR 内部位置算法获取该车厢的头尾 bogie 位置、车厢长度和宽度
-		Vector headPos = null;
-		Vector tailPos = null;
-		double carLength = 0.0;
-		double carWidth = 0.0;
-		try {
-			ObjectArrayList<ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>>> cars =
-					vehicle.getVehicleCarsAndPositions();
-			if (cars != null && carNumber >= 0 && carNumber < cars.size()) {
-				ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>> carEntry =
-						cars.get(carNumber);
-				VehicleCar car = carEntry.left();
-				if (car != null) {
-					carLength = car.getLength();
-					carWidth = car.getWidth();
-				}
-				ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>> positions = carEntry.right();
-				if (positions != null && !positions.isEmpty()) {
-					headPos = positions.get(0).left();
-					tailPos = positions.get(positions.size() - 1).left();
-				}
-			}
-		} catch (Exception ignored) {
-		}
-
+		TrainCullingService.CarGeometry geometry = TrainCullingService.s1mtr$getCarGeometry(vehicle, carNumber);
 		int precision = S1mtrConfig.trainCullingPrecision();
 
-		// 按档位做视锥体 + 射线遮挡检测。全遮挡需连续 5 帧才剔除，避免检查点在孔洞间快速移动导致闪现
-		boolean visible = TrainCullingService.isCarVisible(client, camera, camPos, cx, cy, cz, precision, carLength, carWidth, headPos, tailPos);
+		// 统一判定：与优化渲染路径（VehicleResource.queue）共享同一帧缓存，避免 5 tick 计数翻倍
 		long carKey = vehicle.getId() * 65536L + carNumber;
-		if (TrainCullingService.get().s1mtr$shouldCull(carKey, visible)) {
+		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
+				cx, cy, cz, precision,
+				geometry == null ? 0.0 : geometry.length,
+				geometry == null ? 0.0 : geometry.width,
+				geometry == null ? null : geometry.head,
+				geometry == null ? null : geometry.tail)) {
 			TrainCullingService.get().s1mtr$countCancelledComponent();
 			ci.cancel();
 		}

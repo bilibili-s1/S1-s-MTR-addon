@@ -24,6 +24,7 @@
 		"client.SavedRailScreenBaseMixin",
 		"client.WidgetMapMixin",
 		"client.DynamicVehicleModelCullMixin",
+		"client.OptimizedVehicleCullMixin",
 		"client.VehicleRenderCullMixin",
 		"client.StoredMatrixTransformationsAccessor",
 		"client.GameRendererAccessor",

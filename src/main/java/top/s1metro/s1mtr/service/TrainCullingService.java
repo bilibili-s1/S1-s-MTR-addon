@@ -53,6 +53,9 @@ public final class TrainCullingService {
 	/** 车厢遮挡状态（key = vehicleId*65536+carNumber，value = [连续全遮挡帧数, 最后更新帧号]）。 */
 	private final Map<Long, int[]> occlusionFrames = new HashMap<>();
 
+	/** 本帧剔除判定缓存（key = carKey，value = [是否剔除(1/0), 帧号]）；MTR 双渲染路径共享，避免重复累计帧数。 */
+	private final Map<Long, int[]> cullDecisions = new HashMap<>();
+
 	/** 每节车厢最近一次渲染时的锚点（渲染锚点向上2格），key = vehicleId*65536+carNumber，value = [x,y,z,最后更新帧号]。 */
 	private final Map<Long, double[]> carAnchors = new HashMap<>();
 
@@ -69,6 +72,9 @@ public final class TrainCullingService {
 
 	/** 本帧 MTR 渲染的三角面数（VertexArray.draw 累加，索引数/3）。 */
 	private int frameTriangles = 0;
+
+	/** 本帧判定为剔除的车厢数。 */
+	private int frameCarsCulled = 0;
 
 	/* ===== 冻结射线（/s1ray freeze / clean） ===== */
 
@@ -118,10 +124,12 @@ public final class TrainCullingService {
 		renderedVehicles.clear();
 		frameId++;
 		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
+		cullDecisions.values().removeIf(state -> frameId - state[1] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
 		frameComponentsTotal = 0;
 		frameComponentsRendered = 0;
 		frameTriangles = 0;
+		frameCarsCulled = 0;
 	}
 
 	/** 统计一个进入渲染的列车组件。 */
@@ -148,7 +156,8 @@ public final class TrainCullingService {
 
 	/** 获取本帧渲染统计文本，供 F3 显示。 */
 	public String s1mtr$getRenderStatsText() {
-		return "S1MTR components: " + frameComponentsRendered + "/" + frameComponentsTotal
+		return "S1MTR cars culled: " + frameCarsCulled
+				+ " / parts: " + frameComponentsRendered + "/" + frameComponentsTotal
 				+ " / triangles: " + frameTriangles;
 	}
 
@@ -167,6 +176,36 @@ public final class TrainCullingService {
 		}
 		state[0]++;
 		return state[0] >= OCCLUSION_DELAY_TICKS;
+	}
+
+	/**
+	 * 车厢是否应被剔除（同一帧内对同一车厢只判定一次，结果缓存）。
+	 * <p>
+	 * MTR 车厢有两条渲染路径：优化模型路径（VehicleResource.queue → OptimizedRenderer，渲染车身主体）
+	 * 与旧模型路径（ModelPropertiesPart.render，渲染门/显示屏等附属部件）。两条路径都会对本车厢
+	 * 调用本方法；若各自累计 5 tick 计数，帧数会翻倍、延迟判定失准。因此按帧按车厢缓存
+	 * 可见性判定与 shouldCull 结果，保证每帧只累计一次。
+	 *
+	 * @return true 表示本帧应剔除该车厢的全部渲染
+	 */
+	public boolean s1mtr$evaluateCar(
+			MinecraftClient client, Camera camera, Vec3d camPos,
+			long carKey, double cx, double cy, double cz,
+			int precision, double carLength, double carWidth,
+			Vector headPos, Vector tailPos
+	) {
+		int[] cached = cullDecisions.get(carKey);
+		if (cached != null && cached[1] == frameId) {
+			return cached[0] == 1;
+		}
+		boolean visible = isCarVisible(client, camera, camPos, cx, cy, cz,
+				precision, carLength, carWidth, headPos, tailPos);
+		boolean cull = s1mtr$shouldCull(carKey, visible);
+		cullDecisions.put(carKey, new int[]{cull ? 1 : 0, frameId});
+		if (cull) {
+			frameCarsCulled++;
+		}
+		return cull;
 	}
 
 	/* ===== 冻结射线管理 ===== */
@@ -425,6 +464,52 @@ public final class TrainCullingService {
 						z + dz * i / steps
 				));
 			}
+		}
+	}
+
+	/** 车厢几何快照：头尾 bogie 位置、长度、宽度。 */
+	public static final class CarGeometry {
+		public final Vector head;
+		public final Vector tail;
+		public final double length;
+		public final double width;
+
+		CarGeometry(Vector head, Vector tail, double length, double width) {
+			this.head = head;
+			this.tail = tail;
+			this.length = length;
+			this.width = width;
+		}
+	}
+
+	/**
+	 * 从 MTR 车辆中提取指定车厢的几何（头尾 bogie、长度、宽度）。
+	 * 供两条渲染路径共用，避免各自重复实现产生口径差异。
+	 */
+	public static CarGeometry s1mtr$getCarGeometry(VehicleExtension vehicle, int carNumber) {
+		if (vehicle == null) {
+			return null;
+		}
+		try {
+			ObjectArrayList<ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>>> cars =
+					vehicle.getVehicleCarsAndPositions();
+			if (cars == null || carNumber < 0 || carNumber >= cars.size()) {
+				return null;
+			}
+			ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>> entry = cars.get(carNumber);
+			VehicleCar car = entry.left();
+			ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>> positions = entry.right();
+			if (car == null || positions == null || positions.isEmpty()) {
+				return null;
+			}
+			Vector head = positions.get(0).left();
+			Vector tail = positions.get(positions.size() - 1).left();
+			if (head == null || tail == null) {
+				return null;
+			}
+			return new CarGeometry(head, tail, car.getLength(), car.getWidth());
+		} catch (Exception ignored) {
+			return null;
 		}
 	}
 
