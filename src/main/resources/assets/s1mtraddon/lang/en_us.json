@@ -105,6 +105,8 @@
 	"gui.s1mtr.config.composite_preview_style.tooltip": "How blocks are drawn in the composite builder grid. 0 = default (S1 composite builder uses 3D blocks, ANTE composite builder uses flat item icons); 1 = force flat item icons for both.",
 	"gui.s1mtr.config.train_culling": "Train Culling",
 	"gui.s1mtr.config.train_culling.tooltip": "Enable frustum culling for trains outside the camera view to reduce GPU rendering load.",
+	"gui.s1mtr.config.train_culling_precision": "Train Culling Precision",
+	"gui.s1mtr.config.train_culling_precision.tooltip": "1 = check train car center only; 2 = also check car head and tail; 3-4 = need car center offset info. Higher = more precise culling.",
 	"block.s1mtraddon.multi_direction_node": "Multi-Direction Node",
 	"gui.s1mtr.multi_direction_node.title": "Multi-Direction Node",
 	"gui.s1mtr.multi_direction_node.direction": "Direction (deg):",

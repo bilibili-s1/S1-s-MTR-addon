@@ -1,102 +1,102 @@
 package top.s1metro.s1mtr.mixin.client;
 
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.Camera;
-import org.mtr.mod.render.DynamicVehicleModel;
+import net.minecraft.util.math.Vec3d;
+import org.mtr.core.data.VehicleCar;
+import org.mtr.core.tool.Vector;
+import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectDoubleImmutablePair;
+import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectObjectImmutablePair;
+import org.mtr.mapping.holder.Box;
+import org.mtr.mapping.holder.Identifier;
+import org.mtr.mod.data.VehicleExtension;
 import org.mtr.mod.render.StoredMatrixTransformations;
-import org.mtr.mod.resource.ModelProperties;
 import org.mtr.mod.resource.ModelPropertiesPart;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import top.s1metro.s1mtr.service.S1mtrConfig;
+import top.s1metro.s1mtr.service.TrainCullingService;
 
-import java.util.function.Consumer;
-
-@Mixin(DynamicVehicleModel.class)
+@Mixin(ModelPropertiesPart.class)
 public abstract class DynamicVehicleModelCullMixin {
 
-	private static final double CULL_DIST_SQ = 25000000.0;
-	private static final double FOV_MARGIN_DEG = 5.0;
-
-	@WrapOperation(
-			method = "render",
-			at = @At(
-					value = "INVOKE",
-					target = "Lorg/mtr/mod/resource/ModelProperties;iterateParts(Ljava/util/function/Consumer;)V"
-			)
+	@Inject(
+			method = "render(Lorg/mtr/mapping/holder/Identifier;Lorg/mtr/mod/render/StoredMatrixTransformations;Lorg/mtr/mod/data/VehicleExtension;I[IILorg/mtr/libraries/it/unimi/dsi/fastutil/objects/ObjectArrayList;Z)V",
+			at = @At("HEAD"),
+			cancellable = true
 	)
-	private void s1mtr$wrapIterateParts(
-			ModelProperties modelProperties,
-			Consumer<ModelPropertiesPart> consumer,
-			Operation<Void> original,
-			StoredMatrixTransformations storedMatrixTransformations
+	private void s1mtr$cullPart(
+			Identifier texture,
+			StoredMatrixTransformations storedMatrixTransformations,
+			VehicleExtension vehicle,
+			int carNumber,
+			int[] scrollingDisplayIndexTracker,
+			int light,
+			ObjectArrayList<ObjectDoubleImmutablePair<Box>> openDoorways,
+			boolean fromResourcePackCreator,
+			CallbackInfo ci
 	) {
-		if (!top.s1metro.s1mtr.service.S1mtrConfig.trainCullingEnabled()) {
-			original.call(modelProperties, consumer);
+		// 始终注册车辆供 /getcarpos 和 /s1ray freeze 查询（不依赖剔除是否开启）
+		TrainCullingService.get().s1mtr$registerRenderedVehicle(vehicle);
+
+		if (!S1mtrConfig.trainCullingEnabled()) {
 			return;
 		}
 
 		if (!storedMatrixTransformations.useDefaultOffset) {
-			original.call(modelProperties, consumer);
 			return;
 		}
 
-		if (!s1mtr$isInFrustum(
-				storedMatrixTransformations.initialTranslateX,
-				storedMatrixTransformations.initialTranslateY,
-				storedMatrixTransformations.initialTranslateZ
-		)) {
-			return;
-		}
-
-		original.call(modelProperties, consumer);
-	}
-
-	private static boolean s1mtr$isInFrustum(double x, double y, double z) {
 		MinecraftClient client = MinecraftClient.getInstance();
-		if (client == null) {
-			return true;
+		if (client == null || client.world == null || client.player == null) {
+			return;
 		}
 
-		Camera camera = client.getEntityRenderer().getCamera();
+		Camera camera = ((GameRendererAccessor) client.gameRenderer).s1mtr$getCamera();
 		if (camera == null) {
-			return true;
+			return;
 		}
 
-		net.minecraft.util.math.Vec3d camPos = camera.getPos();
+		Vec3d camPos = camera.getPos();
 
-		double dx = x - camPos.x;
-		double dy = y - camPos.y;
-		double dz = z - camPos.z;
-		double distSq = dx * dx + dy * dy + dz * dz;
+		// 车厢中心位置（来自 StoredMatrixTransformations），计算原点向上 2 个方块
+		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
+		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
+		double cz = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
 
-		if (distSq > CULL_DIST_SQ) {
-			return false;
+		// 从 MTR 内部位置算法获取该车厢的头尾 bogie 位置、车厢长度和宽度
+		Vector headPos = null;
+		Vector tailPos = null;
+		double carLength = 0.0;
+		double carWidth = 0.0;
+		try {
+			ObjectArrayList<ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>>> cars =
+					vehicle.getVehicleCarsAndPositions();
+			if (cars != null && carNumber >= 0 && carNumber < cars.size()) {
+				ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>> carEntry =
+						cars.get(carNumber);
+				VehicleCar car = carEntry.left();
+				if (car != null) {
+					carLength = car.getLength();
+					carWidth = car.getWidth();
+				}
+				ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>> positions = carEntry.right();
+				if (positions != null && !positions.isEmpty()) {
+					headPos = positions.get(0).left();
+					tailPos = positions.get(positions.size() - 1).left();
+				}
+			}
+		} catch (Exception ignored) {
 		}
 
-		double len = Math.sqrt(distSq);
-		if (len > 0.0) {
-			return s1mtr$isInFrustum(camera, dx, dy, dz, len);
+		int precision = S1mtrConfig.trainCullingPrecision();
+
+		// 按档位做视锥体 + 射线遮挡检测，不可见则剔除
+		if (!TrainCullingService.isCarVisible(client, camera, camPos, cx, cy, cz, precision, carLength, carWidth, headPos, tailPos)) {
+			ci.cancel();
 		}
-
-		return true;
-	}
-
-	private static boolean s1mtr$isInFrustum(Camera camera, double dx, double dy, double dz, double len) {
-		float yaw = camera.getYaw();
-		float pitch = camera.getPitch();
-
-		double dirX = -Math.sin(Math.toRadians(yaw)) * Math.cos(Math.toRadians(pitch));
-		double dirY = -Math.sin(Math.toRadians(pitch));
-		double dirZ = Math.cos(Math.toRadians(yaw)) * Math.cos(Math.toRadians(pitch));
-
-		double cosAngle = (dirX * dx + dirY * dy + dirZ * dz) / len;
-
-		float fovDeg = camera.getFov();
-		double halfFovRad = Math.toRadians((fovDeg + FOV_MARGIN_DEG) * 0.5);
-		double frustumCos = Math.cos(halfFovRad);
-
-		return cosAngle >= frustumCos;
 	}
 }

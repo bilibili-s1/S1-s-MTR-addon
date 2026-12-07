@@ -2,12 +2,18 @@ package top.s1metro.s1mtr.client;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.text.Text;
 import org.mtr.mapping.holder.Identifier;
 import org.mtr.mapping.registry.RegistryClient;
 import top.s1metro.s1mtr.S1mtraddon;
+import top.s1metro.s1mtr.client.command.GetCarPosCommand;
+import top.s1metro.s1mtr.client.command.S1RayCommand;
+import top.s1metro.s1mtr.client.render.DebugLineRenderer;
+import top.s1metro.s1mtr.service.S1mtrConfig;
 
 /**
  * 客户端入口。负责建立本模组自己的数据包发送通道，
@@ -56,5 +62,14 @@ public class S1mtraddonClient implements ClientModInitializer {
 				player.sendMessage(Text.literal(String.format("§e[S1MTR] %s %d%%  (%d/%d)", label, pct, done, total)), true);
 			});
 		});
+
+		// /getcarpos：获取最近一辆列车的计算原点与朝向
+		GetCarPosCommand.register();
+
+		// /s1ray：调试射线可视化（始终注册，仅 debugMode=true 时可执行）
+		S1RayCommand.register();
+
+		// 调试射线渲染（WorldRender 事件，仅当冻结线段非空时绘制）
+		WorldRenderEvents.AFTER_TRANSLUCENT.register(DebugLineRenderer::render);
 	}
 }

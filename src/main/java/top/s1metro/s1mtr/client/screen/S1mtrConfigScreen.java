@@ -4,6 +4,7 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.Screen;
 import org.mtr.mapping.holder.ClickableWidget;
 import org.mtr.mapping.holder.MutableText;
+import org.mtr.mapping.holder.Text;
 import org.mtr.mapping.mapper.ButtonWidgetExtension;
 import org.mtr.mapping.mapper.GraphicsHolder;
 import org.mtr.mapping.mapper.GuiDrawing;
@@ -22,10 +23,12 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 	private TextFieldWidgetExtension perTickField;
 	private ButtonWidgetExtension saveButton;
 	private ButtonWidgetExtension trainCullingButton;
+	private ButtonWidgetExtension trainCullingPrecisionButton;
 
 	private int maxSpeedLabelX, maxSpeedLabelY, maxSpeedLabelW, maxSpeedLabelH;
 	private int perTickLabelX, perTickLabelY, perTickLabelW, perTickLabelH;
 	private int trainCullingLabelX, trainCullingLabelY, trainCullingLabelW, trainCullingLabelH;
+	private int trainCullingPrecisionLabelX, trainCullingPrecisionLabelY, trainCullingPrecisionLabelW, trainCullingPrecisionLabelH;
 	private MutableText hoveredTooltip = null;
 
 	public S1mtrConfigScreen(Screen parent) {
@@ -38,7 +41,7 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		super.init2();
 
 		final int panelW = 320;
-		final int panelH = 260;
+		final int panelH = 290;
 		final int panelX = (width - panelW) / 2;
 		final int panelY = (height - panelH) / 2;
 
@@ -58,6 +61,12 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 				button -> toggleTrainCulling());
 		addChild(new ClickableWidget(trainCullingButton));
 
+		trainCullingPrecisionButton = new ButtonWidgetExtension(
+				panelX + 180, panelY + 160, 100, 18,
+				TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling_precision").getString() + ": " + S1mtrConfig.trainCullingPrecision()),
+				button -> toggleTrainCullingPrecision());
+		addChild(new ClickableWidget(trainCullingPrecisionButton));
+
 		saveButton = new ButtonWidgetExtension(panelX + panelW / 2 - 70, panelY + panelH - 44, 140, 20,
 				TextHelper.translatable("gui.s1mtr.config.save"), button -> saveConfig());
 		addChild(new ClickableWidget(saveButton));
@@ -76,12 +85,25 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		trainCullingLabelY = panelY + 130;
 		trainCullingLabelW = 150;
 		trainCullingLabelH = 18;
+
+		trainCullingPrecisionLabelX = panelX + 24;
+		trainCullingPrecisionLabelY = panelY + 160;
+		trainCullingPrecisionLabelW = 150;
+		trainCullingPrecisionLabelH = 18;
 	}
 
 	private void toggleTrainCulling() {
 		S1mtrConfig.get().trainCullingEnabled = !S1mtrConfig.get().trainCullingEnabled;
 		S1mtrConfig.save();
-		trainCullingButton.setMessage2(TextHelper.translatable("gui.s1mtr.config.train_culling").getString() + ": " + (S1mtrConfig.trainCullingEnabled() ? "开" : "关"));
+		trainCullingButton.setMessage2(new Text(TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling").getString() + ": " + (S1mtrConfig.trainCullingEnabled() ? "开" : "关")).data));
+	}
+
+	private void toggleTrainCullingPrecision() {
+		int p = S1mtrConfig.trainCullingPrecision();
+		p = p % 4 + 1;
+		S1mtrConfig.get().trainCullingPrecision = p;
+		S1mtrConfig.save();
+		trainCullingPrecisionButton.setMessage2(new Text(TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling_precision").getString() + ": " + S1mtrConfig.trainCullingPrecision()).data));
 	}
 
 	private void saveConfig() {
@@ -113,7 +135,7 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		renderBackground(graphicsHolder);
 
 		final int panelW = 320;
-		final int panelH = 260;
+		final int panelH = 290;
 		final int panelX = (width - panelW) / 2;
 		final int panelY = (height - panelH) / 2;
 		final int panelX2 = panelX + panelW;
@@ -137,6 +159,8 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 				perTickLabelX, perTickLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
 		graphicsHolder.drawText(TextHelper.translatable("gui.s1mtr.config.train_culling"),
 				trainCullingLabelX, trainCullingLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
+		graphicsHolder.drawText(TextHelper.translatable("gui.s1mtr.config.train_culling_precision"),
+				trainCullingPrecisionLabelX, trainCullingPrecisionLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
 
 		hoveredTooltip = null;
 		if (inRect(mouseX, mouseY, maxSpeedLabelX, maxSpeedLabelY, maxSpeedLabelW, maxSpeedLabelH)) {
@@ -145,6 +169,8 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.placement_per_tick.tooltip");
 		} else if (inRect(mouseX, mouseY, trainCullingLabelX, trainCullingLabelY, trainCullingLabelW, trainCullingLabelH)) {
 			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.train_culling.tooltip");
+		} else if (inRect(mouseX, mouseY, trainCullingPrecisionLabelX, trainCullingPrecisionLabelY, trainCullingPrecisionLabelW, trainCullingPrecisionLabelH)) {
+			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.train_culling_precision.tooltip");
 		}
 
 		super.render(graphicsHolder, mouseX, mouseY, delta);

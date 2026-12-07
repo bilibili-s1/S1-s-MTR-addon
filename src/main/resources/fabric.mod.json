@@ -34,5 +34,8 @@
 		"java": ">=17",
 		"fabric-api": "*",
 		"mtr": ">=4.0.4"
+	},
+	"recommends": {
+		"modmenu": "*"
 	}
 }

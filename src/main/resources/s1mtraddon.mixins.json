@@ -23,8 +23,11 @@
 		"client.RailStyleSelectorScreenMixin",
 		"client.SavedRailScreenBaseMixin",
 		"client.WidgetMapMixin",
+		"client.DynamicVehicleModelCullMixin",
 		"client.VehicleRenderCullMixin",
-		"client.DynamicVehicleModelCullMixin"
+		"client.StoredMatrixTransformationsAccessor",
+		"client.GameRendererAccessor",
+		"client.VehicleModelReloadYieldMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

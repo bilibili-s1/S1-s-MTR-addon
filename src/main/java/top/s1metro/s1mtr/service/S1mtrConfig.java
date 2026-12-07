@@ -2,12 +2,14 @@ package top.s1metro.s1mtr.service;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import java.lang.management.ManagementFactory;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 /**
  * 模组全局配置。
@@ -32,6 +34,12 @@ public final class S1mtrConfig {
 
 	/** 实时列车剔除:开启后对视野外的列车进行遮挡剔除,减少 GPU 渲染负载。默认开启。 */
 	public boolean trainCullingEnabled = true;
+
+	/** 实时列车剔除的精细程度:1 = 只检查车厢中心;2 = 额外检查车厢头部和尾部;3 = 头尾各4个角点;4 = 角点外额外8个中央均匀点。默认1。 */
+	public int trainCullingPrecision = 1;
+
+	/** 调试模式：开启后 /s1ray 命令可用，用于可视化剔除检查点和射线。默认关闭。 */
+	public boolean debugMode = false;
 
 	private static final S1mtrConfig INSTANCE = new S1mtrConfig();
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -58,6 +66,8 @@ public final class S1mtrConfig {
 				INSTANCE.placementPerTick = clampInt(parsed.placementPerTick, 1, 1024, 256);
 				INSTANCE.compositePreviewStyle = clampInt(parsed.compositePreviewStyle, 0, 1, 0);
 				INSTANCE.trainCullingEnabled = parsed.trainCullingEnabled;
+				INSTANCE.trainCullingPrecision = clampInt(parsed.trainCullingPrecision, 1, 4, 1);
+				INSTANCE.debugMode = parsed.debugMode || s1mtr$detectIdeDebugger();
 			}
 		} catch (Exception e) {
 			top.s1metro.s1mtr.S1mtraddon.LOGGER.warn("无法读取 s1mtr 配置,使用默认值: {}", e.getMessage());
@@ -96,11 +106,35 @@ public final class S1mtrConfig {
 		return INSTANCE.trainCullingEnabled;
 	}
 
+	/** 实时列车剔除的精细程度(1-4)。 */
+	public static int trainCullingPrecision() {
+		return clampInt(INSTANCE.trainCullingPrecision, 1, 4, 1);
+	}
+
+	/** 调试模式是否开启。 */
+	public static boolean debugMode() {
+		return INSTANCE.debugMode;
+	}
+
 	private static int clampInt(int value, int min, int max, int fallback) {
 		if (value < min || value > max) {
 			return fallback;
 		}
 		return value;
+	}
+
+	/** 检测 JVM 是否以调试模式启动（IDEA/Eclipse 等 IDE 通常会传入 -agentlib:jdwp= 或 -Xrunjdwp 参数）。 */
+	private static boolean s1mtr$detectIdeDebugger() {
+		try {
+			List<String> args = ManagementFactory.getRuntimeMXBean().getInputArguments();
+			for (String arg : args) {
+				if (arg.contains("jdwp") || arg.contains("Xdebug")) {
+					return true;
+				}
+			}
+		} catch (Exception ignored) {
+		}
+		return false;
 	}
 
 	private static Path configPath() {
