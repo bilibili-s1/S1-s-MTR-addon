@@ -22,6 +22,14 @@ public final class DebugLineRenderer {
 			return;
 		}
 
+		TrainCullingService service = TrainCullingService.get();
+		if (!service.s1mtr$isFreezeActive()) {
+			return;
+		}
+
+		// 配置精度变化时自动重建检查点，调试时无需重复执行 /s1ray freeze
+		service.s1mtr$syncPrecision();
+
 		VertexConsumerProvider consumers = context.consumers();
 		MatrixStack matrixStack = context.matrixStack();
 		if (consumers == null || matrixStack == null) {
@@ -45,41 +53,28 @@ public final class DebugLineRenderer {
 			Matrix4f positionMatrix = entry.getPositionMatrix();
 			Matrix3f normalMatrix = entry.getNormalMatrix();
 
-			// 固定测试立方体线框：世界坐标 (0, 0, 0) 中心，半边长 2，亮绿色
-			drawWireframeCube(buffer, positionMatrix, normalMatrix, 0, 0, 0, 2, 0.0f, 1.0f, 0.0f, 1.0f);
-
-			// 固定测试线段：(0,0,0) -> (10,0,0)，亮红色，验证 freeze lines 绘制路径
-			drawLine(buffer, positionMatrix, normalMatrix, 0, 0, 0, 10, 0, 0, 1.0f, 0.0f, 0.0f, 1.0f);
-
-			List<double[]> lines = TrainCullingService.get().s1mtr$getFreezeLines();
-			if (lines == null || lines.isEmpty()) {
-				return;
-			}
-
-			for (double[] line : lines) {
-				if (line.length < 7) {
-					continue;
+			List<TrainCullingService.FrozenRay> rays = service.s1mtr$getFrozenRays();
+			for (TrainCullingService.FrozenRay ray : rays) {
+				for (double[] seg : ray.segments) {
+					if (seg.length < 7) {
+						continue;
+					}
+					int color = (int) seg[6];
+					float r, g, b;
+					switch (color) {
+						case TrainCullingService.RAY_COLOR_BLOCKED:
+							r = 1.0f; g = 0.0f; b = 0.0f;
+							break;
+						case TrainCullingService.RAY_COLOR_CLEAR:
+						default:
+							r = 1.0f; g = 1.0f; b = 1.0f;
+							break;
+					}
+					drawLine(buffer, positionMatrix, normalMatrix,
+							(float) seg[0], (float) seg[1], (float) seg[2],
+							(float) seg[3], (float) seg[4], (float) seg[5],
+							r, g, b, 1.0f);
 				}
-				int color = (int) line[6];
-				float r, g, b;
-				switch (color) {
-					case 1:
-						r = 1.0f; g = 1.0f; b = 0.0f;
-						break;
-					case 2:
-						r = 1.0f; g = 0.0f; b = 0.0f;
-						break;
-					case 0:
-					default:
-						r = 1.0f; g = 1.0f; b = 1.0f;
-						break;
-				}
-				float a = 1.0f;
-
-				drawLine(buffer, positionMatrix, normalMatrix,
-						(float) line[0], (float) line[1], (float) line[2],
-						(float) line[3], (float) line[4], (float) line[5],
-						r, g, b, a);
 			}
 		} finally {
 			matrixStack.pop();
@@ -92,30 +87,6 @@ public final class DebugLineRenderer {
 								 float r, float g, float b, float a) {
 		buffer.vertex(positionMatrix, x1, y1, z1).color(r, g, b, a).normal(normalMatrix, 0, 1, 0).next();
 		buffer.vertex(positionMatrix, x2, y2, z2).color(r, g, b, a).normal(normalMatrix, 0, 1, 0).next();
-	}
-
-	private static void drawWireframeCube(VertexConsumer buffer, Matrix4f positionMatrix, Matrix3f normalMatrix,
-										  float cx, float cy, float cz, float half,
-										  float r, float g, float b, float a) {
-		float x1 = cx - half, x2 = cx + half;
-		float y1 = cy - half, y2 = cy + half;
-		float z1 = cz - half, z2 = cz + half;
-
-		// 底面
-		drawLine(buffer, positionMatrix, normalMatrix, x1, y1, z1, x2, y1, z1, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x2, y1, z1, x2, y1, z2, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x2, y1, z2, x1, y1, z2, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x1, y1, z2, x1, y1, z1, r, g, b, a);
-		// 顶面
-		drawLine(buffer, positionMatrix, normalMatrix, x1, y2, z1, x2, y2, z1, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x2, y2, z1, x2, y2, z2, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x2, y2, z2, x1, y2, z2, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x1, y2, z2, x1, y2, z1, r, g, b, a);
-		// 竖边
-		drawLine(buffer, positionMatrix, normalMatrix, x1, y1, z1, x1, y2, z1, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x2, y1, z1, x2, y2, z1, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x2, y1, z2, x2, y2, z2, r, g, b, a);
-		drawLine(buffer, positionMatrix, normalMatrix, x1, y1, z2, x1, y2, z2, r, g, b, a);
 	}
 
 	private DebugLineRenderer() {

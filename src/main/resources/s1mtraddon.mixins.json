@@ -27,7 +27,8 @@
 		"client.VehicleRenderCullMixin",
 		"client.StoredMatrixTransformationsAccessor",
 		"client.GameRendererAccessor",
-		"client.VehicleModelReloadYieldMixin"
+		"client.VehicleModelReloadYieldMixin",
+		"client.BlockUpdateDebugRayMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

@@ -2,16 +2,23 @@ package top.s1metro.s1mtr.service;
 
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.Camera;
+import net.minecraft.client.world.ClientWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
+import org.mtr.core.data.VehicleCar;
 import org.mtr.core.tool.Vector;
 import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectObjectImmutablePair;
+import org.mtr.mod.client.MinecraftClientData;
 import org.mtr.mod.data.VehicleExtension;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 基于 MTR 内部位置计算算法的列车遮挡服务。
@@ -34,11 +41,40 @@ public final class TrainCullingService {
 	private static final double FRUSTUM_COS = Math.cos(Math.toRadians(35.0));
 	private static final double DEFAULT_HEIGHT = 3.0;
 
-	/** 当前帧正在被渲染的列车，供 /getcarpos 命令查询。 */
-	private final Map<Long, VehicleExtension> renderedVehicles = new java.util.HashMap<>();
+	/** 全遮挡后延迟剔除的帧数，避免检查点在孔洞间快速移动导致列车闪现。 */
+	private static final int OCCLUSION_DELAY_TICKS = 5;
 
-	/** 调试模式下冻结的线段：每条为 [x1, y1, z1, x2, y2, z2, color]，color: 0=白(无阻挡),1=黄(部分阻挡),2=红(完全阻挡)。 */
-	private final List<double[]> freezeLines = new ArrayList<>();
+	/** 调试射线采样步长（方块）。 */
+	private static final double RAY_STEP = 0.5;
+
+	/** 颜色：0=白(无阻挡), 2=红(被阻挡)。 */
+	public static final int RAY_COLOR_CLEAR = 0;
+	public static final int RAY_COLOR_BLOCKED = 2;
+
+	/** 当前帧正在被渲染的列车，供 /getcarpos 查询。 */
+	private final Map<Long, VehicleExtension> renderedVehicles = new HashMap<>();
+
+	/** 车厢遮挡状态（key = vehicleId*65536+carNumber，value = [连续全遮挡帧数, 最后更新帧号]）。 */
+	private final Map<Long, int[]> occlusionFrames = new HashMap<>();
+
+	/** 帧计数，用于清理已经消失车厢的遮挡状态。 */
+	private int frameId = 0;
+
+	/* ===== 冻结射线（/s1ray freeze / clean） ===== */
+
+	/** 冻结射线列表；每条持有车厢几何快照，检查点按当前配置动态生成。 */
+	private final List<FrozenRay> frozenRays = new ArrayList<>();
+
+	/** 方块 -> 订阅它的冻结射线，方块变化时重算这些射线。 */
+	private final Map<BlockPos, List<FrozenRay>> blockSubscriptions = new HashMap<>();
+
+	/** freeze 那一刻的相机视点（世界坐标），作为所有射线的终点。 */
+	private Vec3d frozenCamPos;
+
+	/** 生成冻结射线检查点所用的精度；配置变化时自动重建。 */
+	private int frozenPrecision = -1;
+
+	private boolean freezeActive = false;
 
 	private TrainCullingService() {
 	}
@@ -57,67 +93,254 @@ public final class TrainCullingService {
 		return renderedVehicles;
 	}
 
-	/** 清空缓存，每帧开始时调用。 */
+	/** 每帧开始时清空渲染缓存，并清理已消失车厢的遮挡状态（超过 2 帧未更新）。 */
 	public void clear() {
 		renderedVehicles.clear();
+		frameId++;
+		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
 	}
 
-	/* ===== 调试线段（/s1ray freeze / clean） ===== */
-
-	/** 添加一条调试线段（检查点 -> 摄像机位置），color: 0=白(无阻挡),1=黄(部分阻挡),2=红(完全阻挡)。 */
-	public void s1mtr$addFreezeLine(double x1, double y1, double z1, double x2, double y2, double z2, int color) {
-		freezeLines.add(new double[]{x1, y1, z1, x2, y2, z2, color});
+	/**
+	 * 车厢可见性延迟判定：连续全遮挡达到 {@link #OCCLUSION_DELAY_TICKS} 帧后才剔除。
+	 * 中途任意一帧恢复可见即清零计数，避免在孔洞之间快速闪现。
+	 *
+	 * @return true 表示本帧应剔除该车厢
+	 */
+	public boolean s1mtr$shouldCull(long carKey, boolean visible) {
+		int[] state = occlusionFrames.computeIfAbsent(carKey, k -> new int[2]);
+		state[1] = frameId;
+		if (visible) {
+			state[0] = 0;
+			return false;
+		}
+		state[0]++;
+		return state[0] >= OCCLUSION_DELAY_TICKS;
 	}
 
-	/** 清除所有冻结的调试线段。 */
-	public void s1mtr$clearFreezeLines() {
-		freezeLines.clear();
+	/* ===== 冻结射线管理 ===== */
+
+	/**
+	 * 冻结当前所有车厢的几何快照 + 相机视点。会先清除上一次 freeze 的所有射线与订阅。
+	 *
+	 * @return 冻结的车厢数量
+	 */
+	public int s1mtr$freeze(MinecraftClient client, Vec3d camPos) {
+		s1mtr$clearFreeze();
+		if (client == null || camPos == null) {
+			return 0;
+		}
+
+		frozenCamPos = camPos;
+		frozenPrecision = S1mtrConfig.trainCullingPrecision();
+		freezeActive = true;
+
+		int carCount = 0;
+		Iterator<VehicleExtension> it = MinecraftClientData.getInstance().vehicles.iterator();
+		while (it.hasNext()) {
+			VehicleExtension vehicle = it.next();
+			try {
+				ObjectArrayList<ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>>> cars =
+						vehicle.getVehicleCarsAndPositions();
+				if (cars == null) {
+					continue;
+				}
+				for (int i = 0; i < cars.size(); i++) {
+					ObjectObjectImmutablePair<VehicleCar, ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>>> carEntry = cars.get(i);
+					VehicleCar car = carEntry.left();
+					ObjectArrayList<ObjectObjectImmutablePair<Vector, Vector>> positions = carEntry.right();
+					if (car == null || positions == null || positions.isEmpty()) {
+						continue;
+					}
+					Vector headPos = positions.get(0).left();
+					Vector tailPos = positions.get(positions.size() - 1).left();
+					if (headPos == null || tailPos == null) {
+						continue;
+					}
+
+					double cx = (headPos.x() + tailPos.x()) / 2.0;
+					double cy = (headPos.y() + tailPos.y()) / 2.0 + 2.0;
+					double cz = (headPos.z() + tailPos.z()) / 2.0;
+					// 复制向量值作为快照，避免 MTR 后续帧复用对象导致几何漂移
+					Vector head = new Vector(headPos.x(), headPos.y(), headPos.z());
+					Vector tail = new Vector(tailPos.x(), tailPos.y(), tailPos.z());
+					frozenRays.add(new FrozenRay(cx, cy, cz, car.getLength(), car.getWidth(), head, tail));
+					carCount++;
+				}
+			} catch (Exception ignored) {
+			}
+		}
+
+		s1mtr$rebuildAll(client.world);
+		return carCount;
 	}
 
-	/** 获取所有冻结的调试线段（每条 [x1,y1,z1,x2,y2,z2,color]）。 */
-	public List<double[]> s1mtr$getFreezeLines() {
-		return freezeLines;
+	/** 清除所有冻结射线、相机视点与方块订阅。 */
+	public void s1mtr$clearFreeze() {
+		frozenRays.clear();
+		blockSubscriptions.clear();
+		frozenCamPos = null;
+		freezeActive = false;
+		frozenPrecision = -1;
+	}
+
+	/**
+	 * 同步配置中的精度档位。精度变化时按当前配置重新生成检查点并重建订阅，
+	 * 这样调试时改配置无需重新执行 /s1ray freeze。
+	 */
+	public void s1mtr$syncPrecision() {
+		if (!freezeActive) {
+			return;
+		}
+		int precision = S1mtrConfig.trainCullingPrecision();
+		if (precision == frozenPrecision) {
+			return;
+		}
+		frozenPrecision = precision;
+		MinecraftClient client = MinecraftClient.getInstance();
+		s1mtr$rebuildAll(client == null ? null : client.world);
+	}
+
+	/** 方块更新回调：重算所有订阅了该方块的射线。 */
+	public void s1mtr$onBlockChanged(BlockPos pos) {
+		if (!freezeActive || pos == null) {
+			return;
+		}
+		List<FrozenRay> rays = blockSubscriptions.get(pos);
+		if (rays == null || rays.isEmpty()) {
+			return;
+		}
+		MinecraftClient client = MinecraftClient.getInstance();
+		ClientWorld world = client == null ? null : client.world;
+		if (world == null) {
+			return;
+		}
+		for (FrozenRay ray : rays) {
+			ray.computeSegments(world);
+		}
+	}
+
+	/** 获取冻结射线列表（渲染器读取其 segments）。 */
+	public List<FrozenRay> s1mtr$getFrozenRays() {
+		return frozenRays;
+	}
+
+	/** 是否有活动冻结射线。 */
+	public boolean s1mtr$isFreezeActive() {
+		return freezeActive;
+	}
+
+	/** 重建所有射线的检查点、订阅与段。 */
+	private void s1mtr$rebuildAll(ClientWorld world) {
+		blockSubscriptions.clear();
+		if (!freezeActive || frozenCamPos == null || world == null) {
+			return;
+		}
+		for (FrozenRay ray : frozenRays) {
+			ray.refreshCheckPoints(frozenPrecision);
+			ray.refreshSubscriptions();
+			for (BlockPos pos : ray.subscribedBlocks) {
+				blockSubscriptions.computeIfAbsent(pos, k -> new ArrayList<>()).add(ray);
+			}
+			ray.computeSegments(world);
+		}
+	}
+
+	/**
+	 * 一条冻结射线：持有车厢几何快照，检查点与段按当前配置动态生成。
+	 * 段格式 [x1,y1,z1,x2,y2,z2,color]，终点为首个不透明方块处（无阻挡则为冻结相机视点）。
+	 */
+	public static final class FrozenRay {
+		final double camX, camY, camZ;
+		final double cx, cy, cz;
+		final double carLength, carWidth;
+		final Vector head, tail;
+
+		final List<double[]> checkPoints = new ArrayList<>();
+		final Set<BlockPos> subscribedBlocks = new HashSet<>();
+		/** 当前渲染段：[x1,y1,z1,x2,y2,z2,color]，终点截断于阻挡方块。 */
+		public final List<double[]> segments = new ArrayList<>();
+
+		FrozenRay(double cx, double cy, double cz, double carLength, double carWidth, Vector head, Vector tail) {
+			Vec3d cam = TrainCullingService.get().frozenCamPos;
+			this.camX = cam == null ? 0.0 : cam.x;
+			this.camY = cam == null ? 0.0 : cam.y;
+			this.camZ = cam == null ? 0.0 : cam.z;
+			this.cx = cx;
+			this.cy = cy;
+			this.cz = cz;
+			this.carLength = carLength;
+			this.carWidth = carWidth;
+			this.head = head;
+			this.tail = tail;
+		}
+
+		/** 按精度重新生成检查点。 */
+		void refreshCheckPoints(int precision) {
+			checkPoints.clear();
+			checkPoints.addAll(s1mtr$generateCheckPoints(cx, cy, cz, precision, carLength, carWidth, head, tail));
+		}
+
+		/** 收集检查点到冻结相机之间经过的所有方块，作为方块更新订阅区域。 */
+		void refreshSubscriptions() {
+			subscribedBlocks.clear();
+			for (double[] p : checkPoints) {
+				collectPath(p[0], p[1], p[2], subscribedBlocks);
+			}
+		}
+
+		/** 重算每条检查点射线的截断终点与颜色。 */
+		void computeSegments(ClientWorld world) {
+			segments.clear();
+			for (double[] p : checkPoints) {
+				double dx = camX - p[0];
+				double dy = camY - p[1];
+				double dz = camZ - p[2];
+				double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+				int steps = Math.max(1, (int) (len / RAY_STEP));
+				double ex = camX, ey = camY, ez = camZ;
+				boolean blocked = false;
+				for (int i = 1; i < steps; i++) {
+					double sx = p[0] + dx * i / steps;
+					double sy = p[1] + dy * i / steps;
+					double sz = p[2] + dz * i / steps;
+					BlockPos pos = BlockPos.ofFloored(sx, sy, sz);
+					if (world.getBlockState(pos).isOpaque()) {
+						ex = sx;
+						ey = sy;
+						ez = sz;
+						blocked = true;
+						break;
+					}
+				}
+				segments.add(new double[]{p[0], p[1], p[2], ex, ey, ez,
+						blocked ? RAY_COLOR_BLOCKED : RAY_COLOR_CLEAR});
+			}
+		}
+
+		/** 采样单个检查点到相机之间的方块（去重）。 */
+		private void collectPath(double x, double y, double z, Set<BlockPos> out) {
+			double dx = camX - x;
+			double dy = camY - y;
+			double dz = camZ - z;
+			double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			int steps = Math.max(1, (int) (len / RAY_STEP));
+			for (int i = 1; i < steps; i++) {
+				out.add(BlockPos.ofFloored(
+						x + dx * i / steps,
+						y + dy * i / steps,
+						z + dz * i / steps
+				));
+			}
+		}
 	}
 
 	/**
 	 * 判断给定点是否被遮挡：从该点向摄像机的反向射线被不透明方块阻挡返回 true。
-	 * 供调试命令计算每个检查点的遮挡状态。
+	 * 供剔除逻辑计算每个检查点的遮挡状态。
 	 */
 	public static boolean s1mtr$isPointOccluded(MinecraftClient client, Camera camera, Vec3d camPos,
 												double x, double y, double z) {
-		if (!s1mtr$inFrustum(camera, x - camPos.x, y - camPos.y, z - camPos.z)) {
-			return true;
-		}
-
-		double dx = camPos.x - x;
-		double dy = camPos.y - y;
-		double dz = camPos.z - z;
-		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-
-		if (len <= 0.0) {
-			return false;
-		}
-
-		if (len > Math.sqrt(CULL_DIST_SQ)) {
-			return true;
-		}
-
-		int steps = Math.max(1, (int) (len / 0.5));
-		double stepX = dx / steps;
-		double stepY = dy / steps;
-		double stepZ = dz / steps;
-
-		for (int i = 1; i < steps; i++) {
-			double sx = x + stepX * i;
-			double sy = y + stepY * i;
-			double sz = z + stepZ * i;
-			BlockPos pos = BlockPos.ofFloored(sx, sy, sz);
-			if (client.world.getBlockState(pos).isOpaque()) {
-				return true;
-			}
-		}
-
-		return false;
+		return !s1mtr$pointVisible(client, camera, camPos, x, y, z);
 	}
 
 	/**
@@ -140,7 +363,7 @@ public final class TrainCullingService {
 	}
 
 	/**
-	 * 按档位生成检查点列表，供 {@link #isCarVisible} 和调试命令复用。
+	 * 按档位生成检查点列表，供 {@link #isCarVisible} 和冻结射线复用。
 	 */
 	public static ObjectArrayList<double[]> s1mtr$generateCheckPoints(
 			double cx, double cy, double cz,

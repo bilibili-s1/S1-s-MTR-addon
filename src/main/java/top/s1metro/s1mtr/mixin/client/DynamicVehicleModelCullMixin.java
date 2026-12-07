@@ -94,8 +94,10 @@ public abstract class DynamicVehicleModelCullMixin {
 
 		int precision = S1mtrConfig.trainCullingPrecision();
 
-		// 按档位做视锥体 + 射线遮挡检测，不可见则剔除
-		if (!TrainCullingService.isCarVisible(client, camera, camPos, cx, cy, cz, precision, carLength, carWidth, headPos, tailPos)) {
+		// 按档位做视锥体 + 射线遮挡检测。全遮挡需连续 5 帧才剔除，避免检查点在孔洞间快速移动导致闪现
+		boolean visible = TrainCullingService.isCarVisible(client, camera, camPos, cx, cy, cz, precision, carLength, carWidth, headPos, tailPos);
+		long carKey = vehicle.getId() * 65536L + carNumber;
+		if (TrainCullingService.get().s1mtr$shouldCull(carKey, visible)) {
 			ci.cancel();
 		}
 	}
