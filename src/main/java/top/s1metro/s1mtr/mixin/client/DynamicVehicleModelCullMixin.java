@@ -47,6 +47,10 @@ public abstract class DynamicVehicleModelCullMixin {
 			return;
 		}
 
+		// F3 统计：进入渲染的组件 +1，先按已渲染计入，剔除时回退
+		TrainCullingService.get().s1mtr$countComponent();
+		TrainCullingService.get().s1mtr$countRenderedComponent();
+
 		// 缓存真实渲染锚点（向上2格），供 /s1ray freeze 使用；不依赖剔除开关
 		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
 		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
@@ -100,6 +104,7 @@ public abstract class DynamicVehicleModelCullMixin {
 		boolean visible = TrainCullingService.isCarVisible(client, camera, camPos, cx, cy, cz, precision, carLength, carWidth, headPos, tailPos);
 		long carKey = vehicle.getId() * 65536L + carNumber;
 		if (TrainCullingService.get().s1mtr$shouldCull(carKey, visible)) {
+			TrainCullingService.get().s1mtr$countCancelledComponent();
 			ci.cancel();
 		}
 	}

@@ -28,7 +28,9 @@
 		"client.StoredMatrixTransformationsAccessor",
 		"client.GameRendererAccessor",
 		"client.VehicleModelReloadYieldMixin",
-		"client.BlockUpdateDebugRayMixin"
+		"client.BlockUpdateDebugRayMixin",
+		"client.MtrTriangleStatsMixin",
+		"client.DebugHudStatsMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

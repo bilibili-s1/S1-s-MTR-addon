@@ -56,24 +56,13 @@ public final class DebugLineRenderer {
 			List<TrainCullingService.FrozenRay> rays = service.s1mtr$getFrozenRays();
 			for (TrainCullingService.FrozenRay ray : rays) {
 				for (double[] seg : ray.segments) {
-					if (seg.length < 7) {
+					if (seg.length < 9) {
 						continue;
-					}
-					int color = (int) seg[6];
-					float r, g, b;
-					switch (color) {
-						case TrainCullingService.RAY_COLOR_BLOCKED:
-							r = 1.0f; g = 0.0f; b = 0.0f;
-							break;
-						case TrainCullingService.RAY_COLOR_CLEAR:
-						default:
-							r = 1.0f; g = 1.0f; b = 1.0f;
-							break;
 					}
 					drawLine(buffer, positionMatrix, normalMatrix,
 							(float) seg[0], (float) seg[1], (float) seg[2],
 							(float) seg[3], (float) seg[4], (float) seg[5],
-							r, g, b, 1.0f);
+							(float) seg[6], (float) seg[7], (float) seg[8], 1.0f);
 				}
 			}
 		} finally {

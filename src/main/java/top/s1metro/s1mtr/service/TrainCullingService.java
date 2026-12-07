@@ -47,10 +47,6 @@ public final class TrainCullingService {
 	/** 调试射线采样步长（方块）。 */
 	private static final double RAY_STEP = 0.5;
 
-	/** 颜色：0=白(无阻挡), 2=红(被阻挡)。 */
-	public static final int RAY_COLOR_CLEAR = 0;
-	public static final int RAY_COLOR_BLOCKED = 2;
-
 	/** 当前帧正在被渲染的列车，供 /getcarpos 查询。 */
 	private final Map<Long, VehicleExtension> renderedVehicles = new HashMap<>();
 
@@ -62,6 +58,17 @@ public final class TrainCullingService {
 
 	/** 帧计数，用于清理已经消失车厢的遮挡状态。 */
 	private int frameId = 0;
+
+	/* ===== F3 渲染统计 ===== */
+
+	/** 本帧进入列车组件渲染入口的次数（每个 ModelPropertiesPart.render 调用算一个组件）。 */
+	private int frameComponentsTotal = 0;
+
+	/** 本帧实际渲染（未被剔除）的列车组件数。 */
+	private int frameComponentsRendered = 0;
+
+	/** 本帧 MTR 渲染的三角面数（VertexArray.draw 累加，索引数/3）。 */
+	private int frameTriangles = 0;
 
 	/* ===== 冻结射线（/s1ray freeze / clean） ===== */
 
@@ -112,6 +119,37 @@ public final class TrainCullingService {
 		frameId++;
 		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
+		frameComponentsTotal = 0;
+		frameComponentsRendered = 0;
+		frameTriangles = 0;
+	}
+
+	/** 统计一个进入渲染的列车组件。 */
+	public void s1mtr$countComponent() {
+		frameComponentsTotal++;
+	}
+
+	/** 统计一个实际渲染（未被剔除）的列车组件。 */
+	public void s1mtr$countRenderedComponent() {
+		frameComponentsRendered++;
+	}
+
+	/** 组件被剔除，回退渲染计数。 */
+	public void s1mtr$countCancelledComponent() {
+		frameComponentsRendered--;
+	}
+
+	/** 累加本帧 MTR 渲染的三角面数。 */
+	public void s1mtr$addTriangles(int count) {
+		if (count > 0) {
+			frameTriangles += count;
+		}
+	}
+
+	/** 获取本帧渲染统计文本，供 F3 显示。 */
+	public String s1mtr$getRenderStatsText() {
+		return "S1MTR components: " + frameComponentsRendered + "/" + frameComponentsTotal
+				+ " / triangles: " + frameTriangles;
 	}
 
 	/**
@@ -281,7 +319,7 @@ public final class TrainCullingService {
 
 		final List<double[]> checkPoints = new ArrayList<>();
 		final Set<BlockPos> subscribedBlocks = new HashSet<>();
-		/** 当前渲染段：[x1,y1,z1,x2,y2,z2,color]，终点截断于阻挡方块。 */
+		/** 当前渲染段：[x1,y1,z1,x2,y2,z2,r,g,b]，终点截断于阻挡方块。 */
 		public final List<double[]> segments = new ArrayList<>();
 
 		FrozenRay(double cx, double cy, double cz, double carLength, double carWidth, Vector head, Vector tail) {
@@ -312,10 +350,23 @@ public final class TrainCullingService {
 			}
 		}
 
-		/** 重算每条检查点射线的截断终点与颜色。 */
+		/**
+		 * 重算每条检查点射线的截断终点与颜色。
+		 * 被阻挡线为红色；未阻挡线按本车厢被阻挡比例从白色过渡到黄色（比例越高越黄）。
+		 */
 		void computeSegments(ClientWorld world) {
 			segments.clear();
-			for (double[] p : checkPoints) {
+			int total = checkPoints.size();
+			if (total == 0) {
+				return;
+			}
+
+			// 先算出每条射线的终点与阻挡状态，暂存于 blockedFlags
+			boolean[] blockedFlags = new boolean[total];
+			double[][] endpoints = new double[total][3];
+			int blockedCount = 0;
+			for (int idx = 0; idx < total; idx++) {
+				double[] p = checkPoints.get(idx);
 				double dx = camX - p[0];
 				double dy = camY - p[1];
 				double dz = camZ - p[2];
@@ -336,8 +387,27 @@ public final class TrainCullingService {
 						break;
 					}
 				}
-				segments.add(new double[]{p[0], p[1], p[2], ex, ey, ez,
-						blocked ? RAY_COLOR_BLOCKED : RAY_COLOR_CLEAR});
+				blockedFlags[idx] = blocked;
+				endpoints[idx] = new double[]{ex, ey, ez};
+				if (blocked) {
+					blockedCount++;
+				}
+			}
+
+			// 白 -> 黄：R 保持 1，G 保持 1，B 从 1 降到 0；红单独留给被阻挡线
+			double occlusionRatio = (double) blockedCount / total;
+			for (int idx = 0; idx < total; idx++) {
+				double[] p = checkPoints.get(idx);
+				double[] e = endpoints[idx];
+				float r, g, b;
+				if (blockedFlags[idx]) {
+					r = 1.0f; g = 0.0f; b = 0.0f;
+				} else {
+					r = 1.0f;
+					g = 1.0f;
+					b = (float) (1.0 - occlusionRatio);
+				}
+				segments.add(new double[]{p[0], p[1], p[2], e[0], e[1], e[2], r, g, b});
 			}
 		}
 
