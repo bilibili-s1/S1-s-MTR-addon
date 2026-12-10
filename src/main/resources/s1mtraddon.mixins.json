@@ -26,6 +26,10 @@
 		"client.DynamicVehicleModelCullMixin",
 		"client.OptimizedVehicleCullMixin",
 		"client.BogieCullMixin",
+		"client.ConnectionCullMixin",
+		"client.RailAccessor",
+		"client.RailCullMixin",
+		"client.DecorationCullMixin",
 		"client.ModelPropertiesPartAccessor",
 		"client.PartDetailsAccessor",
 		"client.VehicleRenderCullMixin",
@@ -34,7 +38,9 @@
 		"client.VehicleModelReloadYieldMixin",
 		"client.BlockUpdateDebugRayMixin",
 		"client.MtrTriangleStatsMixin",
-		"client.DebugHudStatsMixin"
+		"client.DebugHudStatsMixin",
+		"client.ShaderNormalFixMixin",
+		"client.StationColorReloadMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

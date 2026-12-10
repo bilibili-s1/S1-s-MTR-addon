@@ -1,5 +1,7 @@
 package top.s1metro.s1mtr.service;
 
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
@@ -38,8 +40,15 @@ import java.util.Set;
 public final class TrainCullingService {
 
 	private static final double CULL_DIST_SQ = 25000000.0;
-	private static final double FRUSTUM_COS = Math.cos(Math.toRadians(35.0));
+	/** 默认视锥半角（对应 Minecraft 默认 FOV 70°），仅在读取客户端 FOV 失败时使用。 */
+	private static final double DEFAULT_HALF_FOV_DEG = 35.0;
+	/** 视锥判定的固定安全裕量（度），覆盖动态 FOV（速度/寒风效果）与视角抖动。 */
+	private static final double FRUSTUM_MARGIN_DEG = 6.0;
+	/** 视锥半角上限，避免贴近车厢时角半径裕量把阈值推过 90°。 */
+	private static final double MAX_HALF_FOV_DEG = 89.0;
 	private static final double DEFAULT_HEIGHT = 3.0;
+	/** 车厢宽度兜底值（MTR 未提供宽度时使用）。 */
+	private static final double DEFAULT_WIDTH = 2.8;
 
 	/** 全遮挡后延迟剔除的帧数，避免检查点在孔洞间快速移动导致列车闪现。 */
 	private static final int OCCLUSION_DELAY_TICKS = 5;
@@ -138,6 +147,7 @@ public final class TrainCullingService {
 		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
 		cullDecisions.values().removeIf(state -> frameId - state[1] > 2);
 		subPartOcclusion.values().removeIf(state -> frameId - state[1] > 2);
+		staticOcclusion.values().removeIf(state -> frameId - state[1] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
 		framePartIndex = 0;
 		frameComponentsTotal = 0;
@@ -192,6 +202,88 @@ public final class TrainCullingService {
 		}
 		state[0]++;
 		return state[0] >= OCCLUSION_DELAY_TICKS;
+	}
+
+	/** 静态物件（轨道/装饰）独立遮挡帧数（key = 方块坐标打包，value = [连续全遮挡帧数, 最后更新帧号]）。 */
+	private final Map<Long, int[]> staticOcclusion = new HashMap<>();
+
+	/** 每帧清理由 getFrameId 判断过期，静态物件同样使用 5 tick 延迟。 */
+	public int s1mtr$getFrameId() {
+		return frameId;
+	}
+
+	/**
+	 * 世界点的可见性判定（视锥 + 遮挡），供轨道/装饰等静态物件复用。
+	 */
+	public boolean s1mtr$isWorldPointVisible(double x, double y, double z) {
+		MinecraftClient client = MinecraftClient.getInstance();
+		if (client == null || client.world == null || client.player == null) {
+			return true;
+		}
+		Camera camera = ((top.s1metro.s1mtr.mixin.client.GameRendererAccessor) client.gameRenderer).s1mtr$getCamera();
+		if (camera == null) {
+			return true;
+		}
+		return s1mtr$pointVisible(client, camera, camera.getPos(), x, y, z);
+	}
+
+	/**
+	 * 静态物件剔除：连续全遮挡达到 5 tick 才剔除，避免检查点抖动导致闪现。
+	 * key 由方块坐标打包，轨道段与装饰方块各自独立累计。
+	 */
+	public boolean s1mtr$shouldCullStatic(long key, boolean visible) {
+		int[] state = staticOcclusion.computeIfAbsent(key, k -> new int[2]);
+		state[1] = frameId;
+		if (visible) {
+			state[0] = 0;
+			return false;
+		}
+		state[0]++;
+		return state[0] >= OCCLUSION_DELAY_TICKS;
+	}
+
+	/** 把方块坐标打包为 long key。 */
+	public static long s1mtr$packBlockPos(int x, int y, int z) {
+		return ((long) (x & 0x3FFFFFF) << 38) | ((long) (y & 0xFFF) << 26) | (z & 0x3FFFFFF);
+	}
+
+	/**
+	 * 车厢连接处剔除：连接点位于前后两节车厢之间，按水平距离找到最近的两节车厢，
+	 * 只有这两节本帧都被剔除时才剔除连接处，避免单节剔除导致连接处悬空消失。
+	 *
+	 * @return true 表示本帧应剔除该连接处
+	 */
+	public boolean s1mtr$shouldCullConnection(double x, double z) {
+		if (!S1mtrConfig.trainCullingEnabled()) {
+			return false;
+		}
+		Long nearest = null, second = null;
+		double d1 = Double.MAX_VALUE, d2 = Double.MAX_VALUE;
+		for (Map.Entry<Long, int[]> entry : cullDecisions.entrySet()) {
+			if (entry.getValue()[1] != frameId) {
+				continue;
+			}
+			long key = entry.getKey();
+			double[] anchor = carAnchors.get(key);
+			if (anchor == null) {
+				continue;
+			}
+			double dx = anchor[0] - x;
+			double dz = anchor[2] - z;
+			double dist = dx * dx + dz * dz;
+			if (dist < d1) {
+				d2 = d1; second = nearest;
+				d1 = dist; nearest = key;
+			} else if (dist < d2) {
+				d2 = dist; second = key;
+			}
+		}
+		if (nearest == null || second == null) {
+			return false;
+		}
+		int[] a = cullDecisions.get(nearest);
+		int[] b = cullDecisions.get(second);
+		return a != null && a[0] == 1 && b != null && b[0] == 1;
 	}
 
 	/* ===== 4 档 part / bogie 级独立剔除 ===== */
@@ -513,31 +605,14 @@ public final class TrainCullingService {
 			boolean[] blockedFlags = new boolean[total];
 			double[][] endpoints = new double[total][3];
 			int blockedCount = 0;
+			int precision = S1mtrConfig.trainCullingPrecision();
 			for (int idx = 0; idx < total; idx++) {
 				double[] p = checkPoints.get(idx);
-				double dx = camX - p[0];
-				double dy = camY - p[1];
-				double dz = camZ - p[2];
-				double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-				int steps = Math.max(1, (int) (len / RAY_STEP));
-				double ex = camX, ey = camY, ez = camZ;
-				boolean blocked = false;
-				for (int i = 1; i < steps; i++) {
-					double sx = p[0] + dx * i / steps;
-					double sy = p[1] + dy * i / steps;
-					double sz = p[2] + dz * i / steps;
-					BlockPos pos = BlockPos.ofFloored(sx, sy, sz);
-					if (world.getBlockState(pos).isOpaque()) {
-						ex = sx;
-						ey = sy;
-						ez = sz;
-						blocked = true;
-						break;
-					}
-				}
-				blockedFlags[idx] = blocked;
-				endpoints[idx] = new double[]{ex, ey, ez};
-				if (blocked) {
+				RayOcclusion occ = s1mtr$traceRay(world, precision,
+						p[0], p[1], p[2], camX, camY, camZ);
+				blockedFlags[idx] = occ.blocked;
+				endpoints[idx] = new double[]{occ.endX, occ.endY, occ.endZ};
+				if (occ.blocked) {
 					blockedCount++;
 				}
 			}
@@ -647,43 +722,67 @@ public final class TrainCullingService {
 		}
 
 		return s1mtr$anyPointVisible(client, camera, camPos,
-				s1mtr$generateCheckPoints(cx, cy, cz, precision, carLength, carWidth, headPos, tailPos));
+				s1mtr$generateCheckPoints(cx, cy, cz, precision, carLength, carWidth, headPos, tailPos),
+				s1mtr$carRadius(carLength, carWidth));
 	}
 
 	/**
 	 * 按档位生成检查点列表，供 {@link #isCarVisible} 和冻结射线复用。
+	 * <p>
+	 * MTR 提供的 bogie 坐标是转向架实际位置，位于车厢内部、距两端各有一段距离，
+	 * 因此只用于确定车厢轴向；车厢端点必须按 {@code carLength} 从渲染锚点向两侧推算。
+	 * 直接用转向架坐标当端点会漏掉车厢端部，玩家只看到车头/车尾时整节被剔除。
 	 */
 	public static ObjectArrayList<double[]> s1mtr$generateCheckPoints(
 			double cx, double cy, double cz,
 			int precision, double carLength, double carWidth,
 			Vector headPos, Vector tailPos
 	) {
-		double height = DEFAULT_HEIGHT;
 		ObjectArrayList<double[]> checkPoints = new ObjectArrayList<>();
-		checkPoints.add(new double[]{cx, cy, cz}); // 1档：计算原点（中心 + Y偏移2）
+		// 1档：车厢中心（渲染锚点向上2格）
+		checkPoints.add(new double[]{cx, cy, cz});
 
-		if (precision >= 2 && headPos != null && tailPos != null) {
-			// 头尾点落在渲染锚点向上2格的水平面上（cy），水平位置取 bogie 头尾
-			checkPoints.add(new double[]{headPos.x(), cy, headPos.z()});
-			checkPoints.add(new double[]{tailPos.x(), cy, tailPos.z()});
+		if (precision < 2 || headPos == null || tailPos == null) {
+			return checkPoints;
 		}
 
-		if (precision >= 3 && headPos != null && tailPos != null) {
-			addCornerPoints(checkPoints, headPos.x(), headPos.y(), headPos.z(),
-					tailPos.x(), tailPos.y(), tailPos.z(), carWidth, height);
-			addCornerPoints(checkPoints, tailPos.x(), tailPos.y(), tailPos.z(),
-					headPos.x(), headPos.y(), headPos.z(), carWidth, height);
+		double hdx = tailPos.x() - headPos.x();
+		double hdz = tailPos.z() - headPos.z();
+		double hLen = Math.sqrt(hdx * hdx + hdz * hdz);
+		if (hLen <= 0.0) {
+			return checkPoints;
+		}
+		double ux = hdx / hLen;
+		double uz = hdz / hLen;
+		double halfLen = carLength / 2.0;
+		double halfW = (carWidth > 0.0 ? carWidth : DEFAULT_WIDTH) / 2.0;
+		double halfH = DEFAULT_HEIGHT / 2.0;
+		double rx = -uz; // 水平右向量 = 前向 × 上方向
+		double rz = ux;
+
+		// 2档：车厢真实两端，按长度从渲染锚点推算（转向架在车厢内部，不能当端点）
+		double hx = cx + ux * halfLen, hz = cz + uz * halfLen;
+		double tx = cx - ux * halfLen, tz = cz - uz * halfLen;
+		checkPoints.add(new double[]{hx, cy, hz});
+		checkPoints.add(new double[]{tx, cy, tz});
+
+		if (precision >= 3) {
+			addEndCorners(checkPoints, hx, cy, hz, rx, rz, halfW, halfH);
+			addEndCorners(checkPoints, tx, cy, tz, rx, rz, halfW, halfH);
 		}
 
-		if (precision >= 4 && headPos != null && tailPos != null) {
-			addCornerPoints(checkPoints, headPos.x(), headPos.y(), headPos.z(),
-					tailPos.x(), tailPos.y(), tailPos.z(), carWidth, height);
-			addCornerPoints(checkPoints, tailPos.x(), tailPos.y(), tailPos.z(),
-					headPos.x(), headPos.y(), headPos.z(), carWidth, height);
-			addUniformPoints(checkPoints, cx, cy, cz,
-					headPos.x(), headPos.y(), headPos.z(),
-					tailPos.x(), tailPos.y(), tailPos.z(),
-					carLength, carWidth, height);
+		if (precision >= 4) {
+			// 车厢内部均匀点：沿轴线 ±L/4、±L/8 四个截面，每截面上下各一点
+			double quarterLen = carLength / 4.0;
+			double eighthLen = carLength / 8.0;
+			double[] offsets = {-quarterLen, -eighthLen, eighthLen, quarterLen};
+			double quarterH = DEFAULT_HEIGHT / 4.0;
+			for (double off : offsets) {
+				double px = cx + ux * off;
+				double pz = cz + uz * off;
+				checkPoints.add(new double[]{px, cy + quarterH, pz});
+				checkPoints.add(new double[]{px, cy - quarterH, pz});
+			}
 		}
 
 		return checkPoints;
@@ -694,89 +793,107 @@ public final class TrainCullingService {
 	 */
 	private static boolean s1mtr$anyPointVisible(
 			MinecraftClient client, Camera camera, Vec3d camPos,
-			ObjectArrayList<double[]> checkPoints
+			ObjectArrayList<double[]> checkPoints, double carRadius
 	) {
 		for (double[] p : checkPoints) {
-			if (s1mtr$pointVisible(client, camera, camPos, p[0], p[1], p[2])) {
+			if (s1mtr$pointVisible(client, camera, camPos, p[0], p[1], p[2], carRadius)) {
 				return true;
 			}
 		}
 		return false;
 	}
 
-	/**
-	 * 在给定中心点处生成4个角点：沿车厢轴线方向的两端分别向左右（宽度）和上下（高度）偏移。
-	 * {@code centerX,Y,Z} 是当前端点中心，{@code otherX,Y,Z} 是另一端点，用于计算轴线方向。
-	 */
-	private static void addCornerPoints(ObjectArrayList<double[]> result,
-										double centerX, double centerY, double centerZ,
-										double otherX, double otherY, double otherZ,
-										double width, double height) {
-		double dirX = otherX - centerX;
-		double dirY = otherY - centerY;
-		double dirZ = otherZ - centerZ;
-		double dirLen = Math.sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
-		if (dirLen <= 0.0) {
-			return;
-		}
+	/** 在端面中心生成4个角点：水平右向 ±halfW、竖直 ±halfH。 */
+	private static void addEndCorners(ObjectArrayList<double[]> result,
+									 double x, double y, double z,
+									 double rx, double rz, double halfW, double halfH) {
+		result.add(new double[]{x + rx * halfW, y + halfH, z + rz * halfW});
+		result.add(new double[]{x + rx * halfW, y - halfH, z + rz * halfW});
+		result.add(new double[]{x - rx * halfW, y + halfH, z - rz * halfW});
+		result.add(new double[]{x - rx * halfW, y - halfH, z - rz * halfW});
+	}
 
-		double ux = dirX / dirLen;
-		double uy = dirY / dirLen;
-		double uz = dirZ / dirLen;
-
-		// 右方向 = 轴线方向 × 上方向(0,1,0)，即水平垂直于轴线
-		double rx = -uz;
-		double ry = 0.0;
-		double rz = ux;
-		double rLen = Math.sqrt(rx * rx + rz * rz);
-		if (rLen > 0.0) {
-			rx /= rLen;
-			rz /= rLen;
-		}
-
-		double halfW = width / 2.0;
-		double halfH = height / 2.0;
-
-		// 4个角：±right * halfW ± up * halfH
-		result.add(new double[]{centerX + rx * halfW, centerY + halfH, centerZ + rz * halfW});
-		result.add(new double[]{centerX + rx * halfW, centerY - halfH, centerZ + rz * halfW});
-		result.add(new double[]{centerX - rx * halfW, centerY + halfH, centerZ - rz * halfW});
-		result.add(new double[]{centerX - rx * halfW, centerY - halfH, centerZ - rz * halfW});
+	/** 车厢包围球半径，作为视锥判定的角半径裕量来源。 */
+	private static double s1mtr$carRadius(double carLength, double carWidth) {
+		double halfLen = (carLength > 0.0 ? carLength : 0.0) / 2.0;
+		double halfW = (carWidth > 0.0 ? carWidth : DEFAULT_WIDTH) / 2.0;
+		double halfH = DEFAULT_HEIGHT / 2.0;
+		return Math.sqrt(halfLen * halfLen + halfW * halfW + halfH * halfH);
 	}
 
 	/**
-	 * 生成8个均匀分布的额外检查点，用于4档中央开孔墙剔除。
-	 * 在车厢轴线上取4个位置（±L/4, ±L/8），每个位置上下各偏移 height/4。
+	 * 单个方块对射线的遮挡量（0 = 不遮挡，1 = 完全遮挡）。
+	 * <ul>
+	 *   <li>完全不透明方块：立即完全遮挡（1.0）</li>
+	 *   <li>普通玻璃 / 玻璃板：完整透光，零遮挡（0.0）</li>
+	 *   <li>染色玻璃及其他可透光方块（冰、树叶、半砖等）：半遮挡，
+	 *       每层贡献 {@code 1.0 / precision}——1 档 1 层即遮挡，4 档需 4 层</li>
+	 * </ul>
 	 */
-	private static void addUniformPoints(ObjectArrayList<double[]> result,
-										 double cx, double cy, double cz,
-										 double hx, double hy, double hz,
-										 double tx, double ty, double tz,
-										 double carLength, double width, double height) {
-		double dirX = tx - hx;
-		double dirY = ty - hy;
-		double dirZ = tz - hz;
-		double dirLen = Math.sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
-		if (dirLen <= 0.0) {
-			return;
+	private static double s1mtr$blockOcclusion(BlockState state, int precision) {
+		if (state.isAir()) {
+			return 0.0;
 		}
-
-		double ux = dirX / dirLen;
-		double uy = dirY / dirLen;
-		double uz = dirZ / dirLen;
-
-		double quarterLen = carLength / 4.0;
-		double eighthLen = carLength / 8.0;
-		double[] offsets = {-quarterLen, -eighthLen, eighthLen, quarterLen};
-		double quarterH = height / 4.0;
-
-		for (double off : offsets) {
-			double px = cx + ux * off;
-			double py = cy + uy * off;
-			double pz = cz + uz * off;
-			result.add(new double[]{px, py + quarterH, pz});
-			result.add(new double[]{px, py - quarterH, pz});
+		net.minecraft.block.Block block = state.getBlock();
+		if (block == Blocks.GLASS || block == Blocks.GLASS_PANE) {
+			return 0.0;
 		}
+		if (state.isOpaque()) {
+			return 1.0;
+		}
+		return 1.0 / Math.max(1, precision);
+	}
+
+	/** 射线遮挡采样结果。 */
+	private static final class RayOcclusion {
+		final boolean blocked;
+		final double endX, endY, endZ;
+		final double accumulated;
+
+		RayOcclusion(boolean blocked, double ex, double ey, double ez, double accumulated) {
+			this.blocked = blocked;
+			this.endX = ex;
+			this.endY = ey;
+			this.endZ = ez;
+			this.accumulated = accumulated;
+		}
+	}
+
+	/**
+	 * 从检查点向相机追踪射线并累积方块遮挡量。
+	 * 步长 0.5 会重复采样同一方块，按 BlockPos 去重后再计入层数。
+	 */
+	private static RayOcclusion s1mtr$traceRay(ClientWorld world, int precision,
+											 double x, double y, double z,
+											 double camX, double camY, double camZ) {
+		double dx = camX - x;
+		double dy = camY - y;
+		double dz = camZ - z;
+		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		int steps = Math.max(1, (int) (len / RAY_STEP));
+		double accumulated = 0.0;
+		// 跳过起点所在方块：装饰物件的检查点在自身方块中心，若计入自身会被误判为全遮挡。
+		BlockPos originPos = BlockPos.ofFloored(x, y, z);
+		BlockPos lastPos = null;
+		for (int i = 1; i < steps; i++) {
+			double sx = x + dx * i / steps;
+			double sy = y + dy * i / steps;
+			double sz = z + dz * i / steps;
+			BlockPos pos = BlockPos.ofFloored(sx, sy, sz);
+			if (pos.equals(originPos) || pos.equals(lastPos)) {
+				continue;
+			}
+			lastPos = pos;
+			double occ = s1mtr$blockOcclusion(world.getBlockState(pos), precision);
+			if (occ <= 0.0) {
+				continue;
+			}
+			accumulated += occ;
+			if (accumulated >= 1.0) {
+				return new RayOcclusion(true, sx, sy, sz, 1.0);
+			}
+		}
+		return new RayOcclusion(false, camX, camY, camZ, Math.min(1.0, accumulated));
 	}
 
 	/**
@@ -784,8 +901,22 @@ public final class TrainCullingService {
 	 */
 	private static boolean s1mtr$pointVisible(MinecraftClient client, Camera camera, Vec3d camPos,
 											  double x, double y, double z) {
-		if (!s1mtr$inFrustum(camera, x - camPos.x, y - camPos.y, z - camPos.z)) {
+		return s1mtr$pointVisible(client, camera, camPos, x, y, z, 0.0);
+	}
+
+	private static boolean s1mtr$pointVisible(MinecraftClient client, Camera camera, Vec3d camPos,
+											  double x, double y, double z, double carRadius) {
+		if (!s1mtr$inFrustum(camera, x - camPos.x, y - camPos.y, z - camPos.z, carRadius)) {
 			return false;
+		}
+
+		// 摄像头处于方块内部时，射线末端必然落在相机所在方块，
+		// 遮挡判定会把视野内的列车误剔除。此时只保留视锥体剔除，跳过遮挡。
+		if (client.world != null) {
+			BlockPos camBlock = BlockPos.ofFloored(camPos.x, camPos.y, camPos.z);
+			if (!client.world.getBlockState(camBlock).isAir()) {
+				return true;
+			}
 		}
 
 		double dx = camPos.x - x;
@@ -801,25 +932,12 @@ public final class TrainCullingService {
 			return false;
 		}
 
-		int steps = Math.max(1, (int) (len / 0.5));
-		double stepX = dx / steps;
-		double stepY = dy / steps;
-		double stepZ = dz / steps;
-
-		for (int i = 1; i < steps; i++) {
-			double sx = x + stepX * i;
-			double sy = y + stepY * i;
-			double sz = z + stepZ * i;
-			BlockPos pos = BlockPos.ofFloored(sx, sy, sz);
-			if (client.world.getBlockState(pos).isOpaque()) {
-				return false;
-			}
-		}
-
-		return true;
+		RayOcclusion occ = s1mtr$traceRay(client.world, S1mtrConfig.trainCullingPrecision(),
+				x, y, z, camPos.x, camPos.y, camPos.z);
+		return !occ.blocked;
 	}
 
-	private static boolean s1mtr$inFrustum(Camera camera, double dx, double dy, double dz) {
+	private static boolean s1mtr$inFrustum(Camera camera, double dx, double dy, double dz, double carRadius) {
 		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
 		if (len <= 0.0) {
 			return true;
@@ -834,7 +952,28 @@ public final class TrainCullingService {
 
 		double cosAngle = (dirX * dx + dirY * dy + dirZ * dz) / len;
 
-		return cosAngle >= FRUSTUM_COS;
+		// 车厢是有长度的实体：包围球半径换算成角半径，作为视锥裕量。
+		// 车头/车尾已经进入视野但中心检查点仍在视野外时，不会整节剔除。
+		double angularMargin = Math.toDegrees(Math.atan2(carRadius, len));
+		double halfFov = Math.min(MAX_HALF_FOV_DEG,
+				clientFovDeg() / 2.0 + FRUSTUM_MARGIN_DEG + angularMargin);
+		return cosAngle >= Math.cos(Math.toRadians(halfFov));
+	}
+
+	/** 读取客户端 FOV 设置（度）；读取失败时回退默认 70°。 */
+	private static double clientFovDeg() {
+		MinecraftClient client = MinecraftClient.getInstance();
+		if (client == null || client.options == null) {
+			return DEFAULT_HALF_FOV_DEG * 2.0;
+		}
+		try {
+			Integer fov = client.options.getFov().getValue();
+			if (fov != null && fov >= 30 && fov <= 110) {
+				return fov;
+			}
+		} catch (Throwable ignored) {
+		}
+		return DEFAULT_HALF_FOV_DEG * 2.0;
 	}
 
 	private static final class Holder {
