@@ -48,3 +48,8 @@ mtr-decomp/
 build*.log
 compile*.log
 
+# 交接文档与工作区记忆(不入库)
+
+HANDOVER.md
+.workbuddy/
+

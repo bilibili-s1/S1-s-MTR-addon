@@ -4,6 +4,7 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.Screen;
 import org.mtr.mapping.holder.ClickableWidget;
 import org.mtr.mapping.holder.MutableText;
+import org.mtr.mapping.holder.Text;
 import org.mtr.mapping.mapper.ButtonWidgetExtension;
 import org.mtr.mapping.mapper.GraphicsHolder;
 import org.mtr.mapping.mapper.GuiDrawing;
@@ -13,9 +14,6 @@ import org.mtr.mapping.tool.TextCase;
 import org.mtr.mod.screen.MTRScreenBase;
 import top.s1metro.s1mtr.service.S1mtrConfig;
 
-/**
- * 模组配置界面(由 Mod Menu 打开,也可通过 config/s1mtr/config.json 手改)。
- */
 public class S1mtrConfigScreen extends MTRScreenBase {
 
 	private final MinecraftClient clientRef = MinecraftClient.getInstance();
@@ -24,10 +22,13 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 	private TextFieldWidgetExtension maxSpeedField;
 	private TextFieldWidgetExtension perTickField;
 	private ButtonWidgetExtension saveButton;
+	private ButtonWidgetExtension trainCullingButton;
+	private ButtonWidgetExtension trainCullingPrecisionButton;
 
-	// 标签矩形(用于鼠标悬浮显示描述)
 	private int maxSpeedLabelX, maxSpeedLabelY, maxSpeedLabelW, maxSpeedLabelH;
 	private int perTickLabelX, perTickLabelY, perTickLabelW, perTickLabelH;
+	private int trainCullingLabelX, trainCullingLabelY, trainCullingLabelW, trainCullingLabelH;
+	private int trainCullingPrecisionLabelX, trainCullingPrecisionLabelY, trainCullingPrecisionLabelW, trainCullingPrecisionLabelH;
 	private MutableText hoveredTooltip = null;
 
 	public S1mtrConfigScreen(Screen parent) {
@@ -40,7 +41,7 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		super.init2();
 
 		final int panelW = 320;
-		final int panelH = 220;
+		final int panelH = 290;
 		final int panelX = (width - panelW) / 2;
 		final int panelY = (height - panelH) / 2;
 
@@ -53,6 +54,18 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 				panelX + 180, panelY + 90, 100, 18, 4, TextCase.DEFAULT, "[^\\d]", "");
 		perTickField.setText2(String.valueOf(S1mtrConfig.placementPerTick()));
 		addChild(new ClickableWidget(perTickField));
+
+		trainCullingButton = new ButtonWidgetExtension(
+				panelX + 180, panelY + 130, 100, 18,
+				TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling").getString() + ": " + (S1mtrConfig.trainCullingEnabled() ? "开" : "关")),
+				button -> toggleTrainCulling());
+		addChild(new ClickableWidget(trainCullingButton));
+
+		trainCullingPrecisionButton = new ButtonWidgetExtension(
+				panelX + 180, panelY + 160, 100, 18,
+				TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling_precision").getString() + ": " + S1mtrConfig.trainCullingPrecision()),
+				button -> toggleTrainCullingPrecision());
+		addChild(new ClickableWidget(trainCullingPrecisionButton));
 
 		saveButton = new ButtonWidgetExtension(panelX + panelW / 2 - 70, panelY + panelH - 44, 140, 20,
 				TextHelper.translatable("gui.s1mtr.config.save"), button -> saveConfig());
@@ -67,6 +80,30 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		perTickLabelY = panelY + 90;
 		perTickLabelW = 150;
 		perTickLabelH = 18;
+
+		trainCullingLabelX = panelX + 24;
+		trainCullingLabelY = panelY + 130;
+		trainCullingLabelW = 150;
+		trainCullingLabelH = 18;
+
+		trainCullingPrecisionLabelX = panelX + 24;
+		trainCullingPrecisionLabelY = panelY + 160;
+		trainCullingPrecisionLabelW = 150;
+		trainCullingPrecisionLabelH = 18;
+	}
+
+	private void toggleTrainCulling() {
+		S1mtrConfig.get().trainCullingEnabled = !S1mtrConfig.get().trainCullingEnabled;
+		S1mtrConfig.save();
+		trainCullingButton.setMessage2(new Text(TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling").getString() + ": " + (S1mtrConfig.trainCullingEnabled() ? "开" : "关")).data));
+	}
+
+	private void toggleTrainCullingPrecision() {
+		int p = S1mtrConfig.trainCullingPrecision();
+		p = p % 4 + 1;
+		S1mtrConfig.get().trainCullingPrecision = p;
+		S1mtrConfig.save();
+		trainCullingPrecisionButton.setMessage2(new Text(TextHelper.literal(TextHelper.translatable("gui.s1mtr.config.train_culling_precision").getString() + ": " + S1mtrConfig.trainCullingPrecision()).data));
 	}
 
 	private void saveConfig() {
@@ -98,7 +135,7 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		renderBackground(graphicsHolder);
 
 		final int panelW = 320;
-		final int panelH = 220;
+		final int panelH = 290;
 		final int panelX = (width - panelW) / 2;
 		final int panelY = (height - panelH) / 2;
 		final int panelX2 = panelX + panelW;
@@ -120,13 +157,23 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 				maxSpeedLabelX, maxSpeedLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
 		graphicsHolder.drawText(TextHelper.translatable("gui.s1mtr.config.placement_per_tick"),
 				perTickLabelX, perTickLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
+		graphicsHolder.drawText(TextHelper.translatable("gui.s1mtr.config.train_culling"),
+				trainCullingLabelX, trainCullingLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
+		graphicsHolder.drawText(TextHelper.translatable("gui.s1mtr.config.train_culling_precision"),
+				trainCullingPrecisionLabelX, trainCullingPrecisionLabelY + 5, -1, false, GraphicsHolder.getDefaultLight());
 
-		// 鼠标悬浮在标签上时记录描述,稍后绘制 tooltip
 		hoveredTooltip = null;
 		if (inRect(mouseX, mouseY, maxSpeedLabelX, maxSpeedLabelY, maxSpeedLabelW, maxSpeedLabelH)) {
 			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.auto_max_speed.tooltip");
 		} else if (inRect(mouseX, mouseY, perTickLabelX, perTickLabelY, perTickLabelW, perTickLabelH)) {
 			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.placement_per_tick.tooltip");
+		} else if (inRect(mouseX, mouseY, trainCullingLabelX, trainCullingLabelY, trainCullingLabelW, trainCullingLabelH)) {
+			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.train_culling.tooltip");
+		} else if (inRect(mouseX, mouseY, trainCullingPrecisionLabelX, trainCullingPrecisionLabelY, trainCullingPrecisionLabelW, trainCullingPrecisionLabelH)) {
+			hoveredTooltip = TextHelper.translatable("gui.s1mtr.config.train_culling_precision.tooltip");
+			if (S1mtrConfig.trainCullingPrecision() >= 4) {
+				hoveredTooltip = TextHelper.literal(hoveredTooltip.getString() + "\n" + TextHelper.translatable("gui.s1mtr.config.train_culling_precision.tier4").getString());
+			}
 		}
 
 		super.render(graphicsHolder, mouseX, mouseY, delta);
@@ -136,24 +183,31 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		}
 	}
 
-	/** 自绘一个简单的 tooltip 框(避免依赖 MTR 内部 tooltip 工具类)。 */
 	private void drawTooltip(GraphicsHolder graphicsHolder, MutableText text, int mouseX, int mouseY) {
-		final String raw = text.getString();
+		final String[] lines = text.getString().split("\\n");
 		final int padding = 4;
 		final int lineHeight = 12;
 		final int maxWidth = 240;
-		final int textWidth = Math.min(maxWidth, raw.length() * 7 + padding * 2);
+		int widest = 0;
+		for (String line : lines) {
+			widest = Math.max(widest, line.length() * 7);
+		}
+		final int textWidth = Math.min(maxWidth, widest + padding * 2);
+		final int boxH = lineHeight * lines.length + padding * 2;
 		final int boxX = Math.min(mouseX + 12, width - textWidth - 4);
-		final int boxY = Math.min(mouseY + 12, height - lineHeight - padding * 2 - 4);
+		final int boxY = Math.min(mouseY + 12, height - boxH - 4);
 
 		final GuiDrawing guiDrawing = new GuiDrawing(graphicsHolder);
 		guiDrawing.beginDrawingRectangle();
-		guiDrawing.drawRectangle(boxX, boxY, boxX + textWidth, boxY + lineHeight + padding * 2, 0xF0202028);
+		guiDrawing.drawRectangle(boxX, boxY, boxX + textWidth, boxY + boxH, 0xF0202028);
 		guiDrawing.drawRectangle(boxX, boxY, boxX + textWidth, boxY + 1, 0xFF808090);
-		guiDrawing.drawRectangle(boxX, boxY + lineHeight + padding * 2 - 1, boxX + textWidth, boxY + lineHeight + padding * 2, 0xFF808090);
+		guiDrawing.drawRectangle(boxX, boxY + boxH - 1, boxX + textWidth, boxY + boxH, 0xFF808090);
 		guiDrawing.finishDrawingRectangle();
 
-		graphicsHolder.drawText(text, boxX + padding, boxY + padding, 0xFFFFFF, false, GraphicsHolder.getDefaultLight());
+		for (int i = 0; i < lines.length; i++) {
+			graphicsHolder.drawText(TextHelper.literal(lines[i]), boxX + padding, boxY + padding + i * lineHeight,
+					0xFFFFFF, false, GraphicsHolder.getDefaultLight());
+		}
 	}
 
 	private static boolean inRect(int mx, int my, int x, int y, int w, int h) {
