@@ -39,7 +39,6 @@
 		"client.BlockUpdateDebugRayMixin",
 		"client.MtrTriangleStatsMixin",
 		"client.DebugHudStatsMixin",
-		"client.ShaderNormalFixMixin",
 		"client.StationColorReloadMixin"
 	],
 	"injectors": {
