@@ -27,7 +27,6 @@
 		"client.OptimizedVehicleCullMixin",
 		"client.BogieCullMixin",
 		"client.ConnectionCullMixin",
-		"client.RailAccessor",
 		"client.RailCullMixin",
 		"client.DecorationCullMixin",
 		"client.ModelPropertiesPartAccessor",
