@@ -107,7 +107,7 @@
 	"gui.s1mtr.config.train_culling": "剔除",
 	"gui.s1mtr.config.train_culling.tooltip": "开启后对视野外的物体进行遮挡剔除,可减少 GPU 渲染负载。",
 	"gui.s1mtr.config.train_culling_precision": "剔除精细度",
-	"gui.s1mtr.config.train_culling_precision.tooltip": "1 = 只检查车厢中心;2 = 额外检查车厢头部和尾部;3 = 检查车厢四角;4 = 按部件正中央逐块剔除。档位越高剔除越精细。",
+	"gui.s1mtr.config.train_culling_precision.tooltip": "1 = 只检查车厢中心;2 = 额外检查车厢头部和尾部;3 = 检查两端共8个角点;4 = 中部截面再查2×2四点。档位越高剔除越精细。",
 	"gui.s1mtr.config.train_culling_precision.tier4": "§e实验性: 可能导致渲染不稳定",
 	"block.s1mtraddon.multi_direction_node": "万向节点",
 	"gui.s1mtr.multi_direction_node.title": "万向节点设置",

@@ -5,8 +5,10 @@ import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.Perspective;
 import net.minecraft.client.render.Camera;
+import net.minecraft.client.render.Frustum;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
 import org.mtr.core.data.VehicleCar;
 import org.mtr.core.tool.Vector;
@@ -199,7 +201,6 @@ public final class TrainCullingService {
 	/** 获取本帧渲染统计文本，供 F3 显示。 */
 	public String s1mtr$getRenderStatsText() {
 		return "S1MTR cars culled: " + frameCarsCulled
-				+ " / subparts culled: " + frameSubPartsCulled
 				+ " / parts: " + frameComponentsRendered + "/" + frameComponentsTotal
 				+ " / triangles: " + frameTriangles;
 	}
@@ -252,6 +253,47 @@ public final class TrainCullingService {
 			return true;
 		}
 		return s1mtr$pointVisible(client, camera, camera.getPos(), x, y, z, 0.0, includeFrustum);
+	}
+
+	/**
+	 * 世界包围盒可见性：整盒先做一次真实视锥判定，再取 8 个角点 + 正中央共 9 点做遮挡判定，
+	 * 任一点未被遮挡即视为可见。
+	 * <p>
+	 * 用于装饰模型：单点判定会在"模型延伸出方块中心"时误剔除，多点能覆盖横向/高度方向的外沿。
+	 */
+	public boolean s1mtr$isWorldBoxVisible(double minX, double minY, double minZ,
+										   double maxX, double maxY, double maxZ) {
+		MinecraftClient client = MinecraftClient.getInstance();
+		if (client == null || client.world == null || client.player == null) {
+			return true;
+		}
+		Camera camera = ((top.s1metro.s1mtr.mixin.client.GameRendererAccessor) client.gameRenderer).s1mtr$getCamera();
+		if (camera == null) {
+			return true;
+		}
+		Vec3d camPos = camera.getPos();
+
+		Frustum frustum = s1mtr$currentFrustum();
+		boolean frustumChecked = frustum != null;
+		if (frustumChecked && !frustum.isVisible(new Box(minX, minY, minZ, maxX, maxY, maxZ))) {
+			return false;
+		}
+
+		double cx = (minX + maxX) / 2.0;
+		double cy = (minY + maxY) / 2.0;
+		double cz = (minZ + maxZ) / 2.0;
+		double[][] points = {
+				{cx, cy, cz},
+				{minX, minY, minZ}, {maxX, minY, minZ}, {minX, minY, maxZ}, {maxX, minY, maxZ},
+				{minX, maxY, minZ}, {maxX, maxY, minZ}, {minX, maxY, maxZ}, {maxX, maxY, maxZ}
+		};
+		for (double[] p : points) {
+			// frustumChecked 时整盒已判过视锥，这里只补遮挡，避免 9 次重复视锥计算。
+			if (s1mtr$pointVisible(client, camera, camPos, p[0], p[1], p[2], 0.0, !frustumChecked)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -1125,8 +1167,7 @@ public final class TrainCullingService {
 
 	private static boolean s1mtr$pointVisible(MinecraftClient client, Camera camera, Vec3d camPos,
 											  double x, double y, double z, double carRadius, boolean includeFrustum) {
-		if (includeFrustum
-				&& !s1mtr$inFrustum(camera, x - camPos.x, y - camPos.y, z - camPos.z, carRadius)) {
+		if (includeFrustum && !s1mtr$inFrustum(camera, x, y, z, carRadius)) {
 			return false;
 		}
 
@@ -1157,7 +1198,29 @@ public final class TrainCullingService {
 		return !occ.blocked;
 	}
 
-	private static boolean s1mtr$inFrustum(Camera camera, double dx, double dy, double dz, double carRadius) {
+	/**
+	 * 视锥判定：优先使用游戏当前帧的真实 {@link Frustum}，按其 AABB 判定口径检查
+	 * 以检查点为中心、半径 carRadius 的包围盒。
+	 * <p>
+	 * 这样与区块/实体的视锥剔除完全一致：宽屏下水平半 FOV 大于垂直半 FOV，
+	 * 旧实现只用「垂直半 FOV + 固定裕量」的圆锥近似，屏幕左右边缘仍可见的列车会被提前剔除。
+	 * 仅在拿不到视锥（首帧或非渲染线程）时回退到圆锥近似。
+	 */
+	private static boolean s1mtr$inFrustum(Camera camera, double x, double y, double z, double carRadius) {
+		Frustum frustum = s1mtr$currentFrustum();
+		if (frustum != null) {
+			// 真实视锥按屏幕边缘精确裁切，车厢几何由多个检查点覆盖；
+			// 不能再按整节车厢半径膨胀每个点，否则 AABB 几乎总是与视锥相交，剔除永远不触发。
+			// 仅保留 0.05 格补偿浮点误差。
+			double r = 0.05;
+			// Frustum 的 setPosition 已设为相机位置，isVisible(Box) 直接接收世界坐标。
+			return frustum.isVisible(new Box(x - r, y - r, z - r, x + r, y + r, z + r));
+		}
+
+		Vec3d camPos = camera.getPos();
+		double dx = x - camPos.x;
+		double dy = y - camPos.y;
+		double dz = z - camPos.z;
 		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
 		if (len <= 0.0) {
 			return true;
@@ -1172,12 +1235,23 @@ public final class TrainCullingService {
 
 		double cosAngle = (dirX * dx + dirY * dy + dirZ * dz) / len;
 
-		// 车厢是有长度的实体：包围球半径换算成角半径，作为视锥裕量。
-		// 车头/车尾已经进入视野但中心检查点仍在视野外时，不会整节剔除。
 		double angularMargin = Math.toDegrees(Math.atan2(carRadius, len));
 		double halfFov = Math.min(MAX_HALF_FOV_DEG,
 				clientFovDeg() / 2.0 + FRUSTUM_MARGIN_DEG + angularMargin);
 		return cosAngle >= Math.cos(Math.toRadians(halfFov));
+	}
+
+	/** 取当前帧视锥；不可用时返回 null，调用方回退到圆锥近似。 */
+	private static Frustum s1mtr$currentFrustum() {
+		MinecraftClient client = MinecraftClient.getInstance();
+		if (client == null || client.worldRenderer == null) {
+			return null;
+		}
+		try {
+			return ((top.s1metro.s1mtr.mixin.client.WorldRendererAccessor) client.worldRenderer).s1mtr$getFrustum();
+		} catch (Throwable ignored) {
+			return null;
+		}
 	}
 
 	/** 读取客户端 FOV 设置（度）；读取失败时回退默认 70°。 */

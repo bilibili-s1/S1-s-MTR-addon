@@ -36,6 +36,7 @@
 		"mtr": ">=4.0.4"
 	},
 	"recommends": {
-		"modmenu": "*"
+		"modmenu": "*",
+		"smile_libbox": ">=1.0.28"
 	}
 }

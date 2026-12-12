@@ -34,6 +34,8 @@
 		"client.VehicleRenderCullMixin",
 		"client.StoredMatrixTransformationsAccessor",
 		"client.GameRendererAccessor",
+		"client.WorldRendererAccessor",
+		"client.ModelJsonRepairMixin",
 		"client.VehicleModelReloadYieldMixin",
 		"client.BlockUpdateDebugRayMixin",
 		"client.MtrTriangleStatsMixin",
