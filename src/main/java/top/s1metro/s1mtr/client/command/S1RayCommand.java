@@ -42,15 +42,15 @@ public class S1RayCommand {
 						}
 						Vec3d camPos = camera.getPos();
 
-						// 冻结车厢几何 + 相机视点；会先清除上一次 freeze 的所有射线与订阅
-						int carCount = TrainCullingService.get().s1mtr$freeze(client, camPos);
-						if (carCount == 0) {
-							client.player.sendMessage(Text.literal("§c附近未检测到任何列车"), false);
+						// 冻结车厢检查点与相机视点；会先清除上一次 freeze 的所有射线与订阅
+						int total = TrainCullingService.get().s1mtr$freeze(client, camPos);
+						if (total == 0) {
+							client.player.sendMessage(Text.literal("§c附近未检测到列车"), false);
 							return 0;
 						}
 
 						client.player.sendMessage(Text.literal(
-								"§a已冻结 " + carCount + " 节车厢（视点固定，射线截断于阻挡处；改配置/方块更新自动重算，/s1ray clean 清除）"
+								"§a已冻结 " + total + " 节车厢（青色线框球标记车头前方；射线截断于阻挡处，改配置/方块更新自动重算，/s1ray clean 清除）"
 						), false);
 						return 1;
 					}))

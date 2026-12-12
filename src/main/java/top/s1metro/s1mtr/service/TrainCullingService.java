@@ -3,16 +3,21 @@ package top.s1metro.s1mtr.service;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.Perspective;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
 import org.mtr.core.data.VehicleCar;
 import org.mtr.core.tool.Vector;
+import org.mtr.libraries.it.unimi.dsi.fastutil.ints.IntObjectImmutablePair;
 import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.mtr.libraries.it.unimi.dsi.fastutil.objects.ObjectObjectImmutablePair;
+import org.mtr.mapping.holder.Vector3d;
 import org.mtr.mod.client.MinecraftClientData;
+import org.mtr.mod.client.VehicleRidingMovement;
 import org.mtr.mod.data.VehicleExtension;
+import org.mtr.mod.render.StoredMatrixTransformations;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -33,8 +38,9 @@ import java.util.Set;
  * <ul>
  *   <li>1档：渲染锚点向上2格（计算原点）朝摄像机发射一根射线</li>
  *   <li>2档：在计算原点高度平面上，额外检查头部和尾部 bogie 的水平位置</li>
- *   <li>3档：头部和尾部各取模型四个角上的4个点（共8个角点）</li>
- *   <li>4档：在3档8个角点之外，模型中均匀额外再取8个检查点，用于中央开孔墙剔除</li>
+ *   <li>3档：头尾端面各4个角点（横向±1.25格，高度 cy+1.5 / cy-1.0），共8个角点；端面中轴点沿用2档</li>
+ *   <li>长度基准：检查点总长按车长减 0.5 格，两端各向内 0.25 格</li>
+ *   <li>4档：在3档基础上，沿车长的纵向中轴截面放4个点（车长 ±halfLen/3、高度 ±0.5，取中间1/3段，呈2×2），防止墙中间挖洞时整节不渲染</li>
  * </ul>
  */
 public final class TrainCullingService {
@@ -49,6 +55,16 @@ public final class TrainCullingService {
 	private static final double DEFAULT_HEIGHT = 3.0;
 	/** 车厢宽度兜底值（MTR 未提供宽度时使用）。 */
 	private static final double DEFAULT_WIDTH = 2.8;
+	/** 3档角点横向偏移：从中轴往车厢两侧各扩 1.25 格（原 1.5，向中轴靠拢 0.25）。 */
+	private static final double CORNER_LATERAL = 1.25;
+	/** 3档角点上层高度：渲染锚点 +1.5 格（原 +2.5，下移 1 格）。 */
+	private static final double CORNER_UPPER_Y = 1.5;
+	/** 3档角点下层高度：渲染锚点 -1.0 格（原 -0.5，向下 0.5）。 */
+	private static final double CORNER_LOWER_Y = -1.0;
+	/** 检查点计算时车厢长度的缩短量：总长减 0.5 格（两端各内收 0.25）。 */
+	private static final double CAR_LENGTH_INSET = 0.5;
+	/** 轨道段角点距中轴的横向距离：轨道两端各向两侧扩 1.25 格。 */
+	private static final double RAIL_CORNER_LATERAL = 1.25;
 
 	/** 全遮挡后延迟剔除的帧数，避免检查点在孔洞间快速移动导致列车闪现。 */
 	private static final int OCCLUSION_DELAY_TICKS = 5;
@@ -148,6 +164,7 @@ public final class TrainCullingService {
 		cullDecisions.values().removeIf(state -> frameId - state[1] > 2);
 		subPartOcclusion.values().removeIf(state -> frameId - state[1] > 2);
 		staticOcclusion.values().removeIf(state -> frameId - state[1] > 2);
+		railSegmentOcclusion.values().removeIf(state -> frameId - state[1] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
 		framePartIndex = 0;
 		frameComponentsTotal = 0;
@@ -213,9 +230,19 @@ public final class TrainCullingService {
 	}
 
 	/**
-	 * 世界点的可见性判定（视锥 + 遮挡），供轨道/装饰等静态物件复用。
+	 * 世界点的可见性判定（视锥 + 遮挡），供装饰等物件复用。
 	 */
 	public boolean s1mtr$isWorldPointVisible(double x, double y, double z) {
+		return s1mtr$isWorldPointVisible(x, y, z, true);
+	}
+
+	/**
+	 * 世界点的可见性判定。
+	 *
+	 * @param includeFrustum 是否做视锥判定。轨道段传 false：MTR 自身已按视锥剔除屏幕外的段，
+	 *                       这里的圆锥近似比真实视锥更严格，会让屏幕边缘仍可见的段被误剔除。
+	 */
+	public boolean s1mtr$isWorldPointVisible(double x, double y, double z, boolean includeFrustum) {
 		MinecraftClient client = MinecraftClient.getInstance();
 		if (client == null || client.world == null || client.player == null) {
 			return true;
@@ -224,7 +251,7 @@ public final class TrainCullingService {
 		if (camera == null) {
 			return true;
 		}
-		return s1mtr$pointVisible(client, camera, camera.getPos(), x, y, z);
+		return s1mtr$pointVisible(client, camera, camera.getPos(), x, y, z, 0.0, includeFrustum);
 	}
 
 	/**
@@ -240,6 +267,96 @@ public final class TrainCullingService {
 		}
 		state[0]++;
 		return state[0] >= OCCLUSION_DELAY_TICKS;
+	}
+
+	/** 轨道分段的独立剔除状态（key = 段中心方块坐标，value = [连续全遮挡帧数, 最后更新帧号]）。 */
+	private final Map<Long, int[]> railSegmentOcclusion = new HashMap<>();
+
+	/** /s1ray freeze 最近一次冻结的车厢数量。 */
+	private int lastFreezeCarCount;
+
+	/**
+	 * 轨道分段剔除：一段取 5 个采样点——模型两端的 4 个角点（每端沿中轴横向 ±{@link #RAIL_CORNER_LATERAL} 格）
+	 * 加段正中央一点。前后端中轴与高度均取自轨道自身的定义参数（MTR 传给 renderRail 的几何），
+	 * 任一点可见即保留该段，五点全遮挡连续 5 tick 才剔除。每段按 blockPos 独立计数，
+	 * 使一条长轨道能逐段消失/出现，而不是整条一起弹出。
+	 * <p>
+	 * 参数对应 MTR {@code RailMath.renderSegment} 传给 {@code renderRail} 的前 10 个 double：
+	 * 后端两侧 (rearAx,rearAz)/(rearBx,rearBz)、前端两侧 (frontAx,frontAz)/(frontBx,frontBz)、
+	 * 后端高度 rearY、前端高度 frontY。每端两点取中点得中轴点，连线方向即轨道走向，
+	 * 其水平法向为横向，角点统一从中轴沿横向扩 1.25 格。
+	 *
+	 * @return true 表示本帧应剔除该段
+	 */
+	public boolean s1mtr$shouldCullRailSegment(
+			long key,
+			double rearAx, double rearAz, double rearBx, double rearBz,
+			double frontAx, double frontAz, double frontBx, double frontBz,
+			double rearY, double frontY
+	) {
+		double[][] points = s1mtr$railSegmentCheckPoints(
+				rearAx, rearAz, rearBx, rearBz, frontAx, frontAz, frontBx, frontBz, rearY, frontY);
+
+		// 轨道段只做遮挡判定，不做视锥判定：MTR 渲染链自身已按视锥剔除屏幕外的段，
+		// 而 s1mtr$inFrustum 是水平 FOV/2 + 6° 的圆锥近似（无 carRadius 裕量），
+		// 比真实视锥更严。若在此也判视锥，5 点同时落进圆锥外就会把屏幕边缘仍可见的段误剔除。
+		boolean visible = false;
+		for (double[] p : points) {
+			if (s1mtr$isWorldPointVisible(p[0], p[1], p[2], false)) {
+				visible = true;
+				break;
+			}
+		}
+
+		int[] state = railSegmentOcclusion.computeIfAbsent(key, k -> new int[2]);
+		state[1] = frameId;
+		if (visible) {
+			state[0] = 0;
+			return false;
+		}
+		state[0]++;
+		return state[0] >= OCCLUSION_DELAY_TICKS;
+	}
+
+	/**
+	 * 生成轨道段的 5 个判定点（两端 4 角 + 正中央），供分段遮挡判定使用。
+	 * 返回数组每项为 {x, y, z}，顺序：后左、后右、前左、前右、中心。
+	 */
+	public static double[][] s1mtr$railSegmentCheckPoints(
+			double rearAx, double rearAz, double rearBx, double rearBz,
+			double frontAx, double frontAz, double frontBx, double frontBz,
+			double rearY, double frontY
+	) {
+		// 每端两角点取中点 = 该端中轴点
+		double rearX = (rearAx + rearBx) / 2.0;
+		double rearZ = (rearAz + rearBz) / 2.0;
+		double frontX = (frontAx + frontBx) / 2.0;
+		double frontZ = (frontAz + frontBz) / 2.0;
+
+		// 轨道走向（水平）与其法向（横向）
+		double dx = frontX - rearX;
+		double dz = frontZ - rearZ;
+		double len = Math.sqrt(dx * dx + dz * dz);
+		double lateralX, lateralZ;
+		if (len > 1e-6) {
+			lateralX = -dz / len;
+			lateralZ = dx / len;
+		} else {
+			// 退化段（两端重合）：横向取固定 X 轴，保证仍有 4 个不同角点
+			lateralX = 1.0;
+			lateralZ = 0.0;
+		}
+
+		double lx = lateralX * RAIL_CORNER_LATERAL;
+		double lz = lateralZ * RAIL_CORNER_LATERAL;
+
+		return new double[][]{
+				{rearX + lx, rearY, rearZ + lz},
+				{rearX - lx, rearY, rearZ - lz},
+				{frontX + lx, frontY, frontZ + lz},
+				{frontX - lx, frontY, frontZ - lz},
+				{(rearX + frontX) / 2.0, (rearY + frontY) / 2.0, (rearZ + frontZ) / 2.0}
+		};
 	}
 
 	/** 把方块坐标打包为 long key。 */
@@ -472,8 +589,14 @@ public final class TrainCullingService {
 			}
 		}
 
+		lastFreezeCarCount = carCount;
 		s1mtr$rebuildAll(client.world);
 		return carCount;
+	}
+
+	/** 最近一次 freeze 冻结的车厢数。 */
+	public int s1mtr$getLastFreezeCarCount() {
+		return lastFreezeCarCount;
 	}
 
 	/** 清除所有冻结射线、相机视点与方块订阅。 */
@@ -483,6 +606,7 @@ public final class TrainCullingService {
 		frozenCamPos = null;
 		freezeActive = false;
 		frozenPrecision = -1;
+		lastFreezeCarCount = 0;
 	}
 
 	/**
@@ -548,7 +672,7 @@ public final class TrainCullingService {
 	}
 
 	/**
-	 * 一条冻结射线：持有车厢几何快照，检查点与段按当前配置动态生成。
+	 * 一条冻结的车厢射线：持有车厢几何快照，检查点与段按当前配置动态生成。
 	 * 段格式 [x1,y1,z1,x2,y2,z2,color]，终点为首个不透明方块处（无阻挡则为冻结相机视点）。
 	 */
 	public static final class FrozenRay {
@@ -556,12 +680,17 @@ public final class TrainCullingService {
 		final double cx, cy, cz;
 		final double carLength, carWidth;
 		final Vector head, tail;
+		/** 列车前向单位向量（水平）：head→tail，与 /getcarpos 朝向口径一致。 */
+		public final double frontDirX, frontDirZ;
+		/** 车头端面中心世界坐标：锚点沿前向推 halfLen。 */
+		public final double frontX, frontY, frontZ;
 
 		final List<double[]> checkPoints = new ArrayList<>();
 		final Set<BlockPos> subscribedBlocks = new HashSet<>();
 		/** 当前渲染段：[x1,y1,z1,x2,y2,z2,r,g,b]，终点截断于阻挡方块。 */
 		public final List<double[]> segments = new ArrayList<>();
 
+		/** 车厢射线构造。 */
 		FrozenRay(double cx, double cy, double cz, double carLength, double carWidth, Vector head, Vector tail) {
 			Vec3d cam = TrainCullingService.get().frozenCamPos;
 			this.camX = cam == null ? 0.0 : cam.x;
@@ -574,9 +703,25 @@ public final class TrainCullingService {
 			this.carWidth = carWidth;
 			this.head = head;
 			this.tail = tail;
+
+			// 前向 = head→tail（positions.get(0)→末位），与 /getcarpos 朝向口径一致
+			double hdx = head == null || tail == null ? 0.0 : tail.x() - head.x();
+			double hdz = head == null || tail == null ? 0.0 : tail.z() - head.z();
+			double hLen = Math.sqrt(hdx * hdx + hdz * hdz);
+			if (hLen > 1e-6) {
+				this.frontDirX = hdx / hLen;
+				this.frontDirZ = hdz / hLen;
+			} else {
+				this.frontDirX = 0.0;
+				this.frontDirZ = 0.0;
+			}
+			double halfLen = Math.max(0.0, carLength - CAR_LENGTH_INSET) / 2.0;
+			this.frontX = cx + this.frontDirX * halfLen;
+			this.frontY = cy;
+			this.frontZ = cz + this.frontDirZ * halfLen;
 		}
 
-		/** 按精度重新生成检查点。 */
+		/** 按档位动态生成检查点。 */
 		void refreshCheckPoints(int precision) {
 			checkPoints.clear();
 			checkPoints.addAll(s1mtr$generateCheckPoints(cx, cy, cz, precision, carLength, carWidth, head, tail));
@@ -698,6 +843,74 @@ public final class TrainCullingService {
 	}
 
 	/**
+	 * 玩家是否正乘坐指定列车。MTR 的乘坐状态由 {@link VehicleRidingMovement} 维护。
+	 */
+	public static boolean s1mtr$isRiding(VehicleExtension vehicle) {
+		if (vehicle == null) {
+			return false;
+		}
+		try {
+			return VehicleRidingMovement.isRiding(vehicle.getId());
+		} catch (Throwable ignored) {
+			return false;
+		}
+	}
+
+	/**
+	 * 玩家在指定列车上所处的车厢号；未乘坐该列车返回 -1。
+	 */
+	public static int s1mtr$getRidingCarNumber(VehicleExtension vehicle) {
+		if (vehicle == null) {
+			return -1;
+		}
+		try {
+			IntObjectImmutablePair<ObjectObjectImmutablePair<Vector3d, Double>> riding =
+					VehicleRidingMovement.getRidingVehicleCarNumberAndOffset(vehicle.getId());
+			return riding == null ? -1 : riding.leftInt();
+		} catch (Throwable ignored) {
+			return -1;
+		}
+	}
+
+	/** 当前是否第一人称视角。 */
+	public static boolean s1mtr$isFirstPerson() {
+		MinecraftClient client = MinecraftClient.getInstance();
+		if (client == null || client.options == null) {
+			return false;
+		}
+		try {
+			return client.options.getPerspective() == Perspective.FIRST_PERSON;
+		} catch (Throwable ignored) {
+			return false;
+		}
+	}
+
+	/**
+	 * 取得车厢渲染锚点的世界坐标（+2Y）。
+	 * <p>
+	 * 非乘坐列车：直接读 {@code initialTranslate}（MTR 以世界坐标渲染）。
+	 * 乘坐列车：MTR 为避免远距离精度问题改用相对相机偏移，{@code initialTranslate} 恒为 0，
+	 * 因此退化为用 bogie 几何中点 +2Y 推导世界坐标（与 freeze 的 fallback 同口径）。
+	 */
+	public static double[] s1mtr$resolveWorldAnchor(
+			StoredMatrixTransformations st, VehicleExtension vehicle, int carNumber,
+			double initialX, double initialY, double initialZ
+	) {
+		if (st != null && st.useDefaultOffset) {
+			return new double[]{initialX, initialY + 2.0, initialZ};
+		}
+		CarGeometry geometry = s1mtr$getCarGeometry(vehicle, carNumber);
+		if (geometry == null || geometry.head == null || geometry.tail == null) {
+			return null;
+		}
+		return new double[]{
+				(geometry.head.x() + geometry.tail.x()) / 2.0,
+				(geometry.head.y() + geometry.tail.y()) / 2.0 + 2.0,
+				(geometry.head.z() + geometry.tail.z()) / 2.0
+		};
+	}
+
+	/**
 	 * 判断给定点是否被遮挡：从该点向摄像机的反向射线被不透明方块阻挡返回 true。
 	 * 供剔除逻辑计算每个检查点的遮挡状态。
 	 */
@@ -754,9 +967,8 @@ public final class TrainCullingService {
 		}
 		double ux = hdx / hLen;
 		double uz = hdz / hLen;
-		double halfLen = carLength / 2.0;
-		double halfW = (carWidth > 0.0 ? carWidth : DEFAULT_WIDTH) / 2.0;
-		double halfH = DEFAULT_HEIGHT / 2.0;
+		// 检查点总长减 0.5 格，两端各向内 0.25 格
+		double halfLen = Math.max(0.0, carLength - CAR_LENGTH_INSET) / 2.0;
 		double rx = -uz; // 水平右向量 = 前向 × 上方向
 		double rz = ux;
 
@@ -767,22 +979,22 @@ public final class TrainCullingService {
 		checkPoints.add(new double[]{tx, cy, tz});
 
 		if (precision >= 3) {
-			addEndCorners(checkPoints, hx, cy, hz, rx, rz, halfW, halfH);
-			addEndCorners(checkPoints, tx, cy, tz, rx, rz, halfW, halfH);
+			// 3档：每个端面 4 个角点（横向 ±1.25，高度 cy+1.5 / cy-1.0），共 8 个角点；
+			// 端面中轴沿用 2 档的点，不再额外重复。
+			addEndCorners(checkPoints, hx, cy, hz, rx, rz);
+			addEndCorners(checkPoints, tx, cy, tz, rx, rz);
 		}
 
 		if (precision >= 4) {
-			// 车厢内部均匀点：沿轴线 ±L/4、±L/8 四个截面，每截面上下各一点
-			double quarterLen = carLength / 4.0;
-			double eighthLen = carLength / 8.0;
-			double[] offsets = {-quarterLen, -eighthLen, eighthLen, quarterLen};
-			double quarterH = DEFAULT_HEIGHT / 4.0;
-			for (double off : offsets) {
-				double px = cx + ux * off;
-				double pz = cz + uz * off;
-				checkPoints.add(new double[]{px, cy + quarterH, pz});
-				checkPoints.add(new double[]{px, cy - quarterH, pz});
-			}
+			// 4档：沿车长的纵向中轴截面上放 4 个点（2×2），车长/高度都取中间 1/3 段两端。
+			// 车长 ±halfLen/3（全长 ±1/6）、高度 ±DEFAULT_HEIGHT/6（车厢高 3 → ±0.5），横向在中轴。
+			// 点贴近车厢几何中心：墙中间挖洞时视线能穿过洞看到车身，避免整节被误剔除。
+			double along = halfLen / 3.0;
+			double vertical = DEFAULT_HEIGHT / 6.0;
+			checkPoints.add(new double[]{cx + ux * along, cy + vertical, cz + uz * along});
+			checkPoints.add(new double[]{cx + ux * along, cy - vertical, cz + uz * along});
+			checkPoints.add(new double[]{cx - ux * along, cy + vertical, cz - uz * along});
+			checkPoints.add(new double[]{cx - ux * along, cy - vertical, cz - uz * along});
 		}
 
 		return checkPoints;
@@ -803,14 +1015,16 @@ public final class TrainCullingService {
 		return false;
 	}
 
-	/** 在端面中心生成4个角点：水平右向 ±halfW、竖直 ±halfH。 */
+	/** 在端面生成4个角点：横向 ±1.5、高度 cy+1.5 / cy-0.5。 */
 	private static void addEndCorners(ObjectArrayList<double[]> result,
 									 double x, double y, double z,
-									 double rx, double rz, double halfW, double halfH) {
-		result.add(new double[]{x + rx * halfW, y + halfH, z + rz * halfW});
-		result.add(new double[]{x + rx * halfW, y - halfH, z + rz * halfW});
-		result.add(new double[]{x - rx * halfW, y + halfH, z - rz * halfW});
-		result.add(new double[]{x - rx * halfW, y - halfH, z - rz * halfW});
+									 double rx, double rz) {
+		double upperY = y + CORNER_UPPER_Y;
+		double lowerY = y + CORNER_LOWER_Y;
+		result.add(new double[]{x + rx * CORNER_LATERAL, upperY, z + rz * CORNER_LATERAL});
+		result.add(new double[]{x - rx * CORNER_LATERAL, upperY, z - rz * CORNER_LATERAL});
+		result.add(new double[]{x + rx * CORNER_LATERAL, lowerY, z + rz * CORNER_LATERAL});
+		result.add(new double[]{x - rx * CORNER_LATERAL, lowerY, z - rz * CORNER_LATERAL});
 	}
 
 	/** 车厢包围球半径，作为视锥判定的角半径裕量来源。 */
@@ -901,12 +1115,18 @@ public final class TrainCullingService {
 	 */
 	private static boolean s1mtr$pointVisible(MinecraftClient client, Camera camera, Vec3d camPos,
 											  double x, double y, double z) {
-		return s1mtr$pointVisible(client, camera, camPos, x, y, z, 0.0);
+		return s1mtr$pointVisible(client, camera, camPos, x, y, z, 0.0, true);
 	}
 
 	private static boolean s1mtr$pointVisible(MinecraftClient client, Camera camera, Vec3d camPos,
 											  double x, double y, double z, double carRadius) {
-		if (!s1mtr$inFrustum(camera, x - camPos.x, y - camPos.y, z - camPos.z, carRadius)) {
+		return s1mtr$pointVisible(client, camera, camPos, x, y, z, carRadius, true);
+	}
+
+	private static boolean s1mtr$pointVisible(MinecraftClient client, Camera camera, Vec3d camPos,
+											  double x, double y, double z, double carRadius, boolean includeFrustum) {
+		if (includeFrustum
+				&& !s1mtr$inFrustum(camera, x - camPos.x, y - camPos.y, z - camPos.z, carRadius)) {
 			return false;
 		}
 

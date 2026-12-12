@@ -39,7 +39,17 @@ public abstract class BogieCullMixin {
 		if (!S1mtrConfig.trainCullingEnabled()) {
 			return;
 		}
-		if (!storedMatrixTransformations.useDefaultOffset) {
+
+		// 第一人称下，玩家乘坐列车的全部转向架都不可见，直接剔除（所有档位）
+		if (TrainCullingService.s1mtr$isFirstPerson()
+				&& TrainCullingService.s1mtr$isRiding(vehicle)) {
+			ci.cancel();
+			return;
+		}
+
+		// 乘坐列车时，玩家所在那一节的转向架强制保留
+		if (TrainCullingService.s1mtr$isRiding(vehicle)
+				&& TrainCullingService.s1mtr$getRidingCarNumber(vehicle) == carNumber) {
 			return;
 		}
 
@@ -57,9 +67,15 @@ public abstract class BogieCullMixin {
 		int precision = S1mtrConfig.trainCullingPrecision();
 
 		// 跟随车厢剔除结果（按帧缓存，与车身主体/附属部件共享）
-		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
-		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
-		double cz = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
+		double initialX = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
+		double initialY = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY();
+		double initialZ = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
+		double[] anchor = TrainCullingService.s1mtr$resolveWorldAnchor(
+				storedMatrixTransformations, vehicle, carNumber, initialX, initialY, initialZ);
+		if (anchor == null) {
+			return;
+		}
+		double cx = anchor[0], cy = anchor[1], cz = anchor[2];
 		TrainCullingService.CarGeometry geometry = TrainCullingService.s1mtr$getCarGeometry(vehicle, carNumber);
 		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
 				cx, cy, cz, precision,

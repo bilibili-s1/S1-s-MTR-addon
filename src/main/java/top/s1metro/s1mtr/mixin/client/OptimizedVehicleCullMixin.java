@@ -42,7 +42,9 @@ public abstract class OptimizedVehicleCullMixin {
 		if (!S1mtrConfig.trainCullingEnabled()) {
 			return;
 		}
-		if (!storedMatrixTransformations.useDefaultOffset) {
+		// 乘坐列车时也要参与剔除；仅玩家所在那一节强制保留。
+		if (TrainCullingService.get().s1mtr$isRiding(vehicle)
+				&& TrainCullingService.get().s1mtr$getRidingCarNumber(vehicle) == carNumber) {
 			return;
 		}
 
@@ -56,10 +58,17 @@ public abstract class OptimizedVehicleCullMixin {
 		}
 		Vec3d camPos = camera.getPos();
 
-		// 渲染锚点 = initialTranslate + 2Y，与旧路径及 freeze 保持同一基准
-		double cx = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
-		double cy = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY() + 2.0;
-		double cz = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
+		// 渲染锚点 = initialTranslate + 2Y；乘坐列车时 initialTranslate 是相对偏移，
+		// 需退化为 bogie 几何中点推导世界坐标。
+		double initialX = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
+		double initialY = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY();
+		double initialZ = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
+		double[] anchor = TrainCullingService.s1mtr$resolveWorldAnchor(
+				storedMatrixTransformations, vehicle, carNumber, initialX, initialY, initialZ);
+		if (anchor == null) {
+			return;
+		}
+		double cx = anchor[0], cy = anchor[1], cz = anchor[2];
 		TrainCullingService.get().s1mtr$cacheCarAnchor(vehicle.getId(), carNumber, cx, cy, cz);
 
 		TrainCullingService.CarGeometry geometry = TrainCullingService.s1mtr$getCarGeometry(vehicle, carNumber);
