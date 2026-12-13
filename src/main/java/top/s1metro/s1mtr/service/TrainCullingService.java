@@ -7,6 +7,7 @@ import net.minecraft.client.option.Perspective;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.render.Frustum;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.util.Util;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
@@ -70,7 +71,17 @@ public final class TrainCullingService {
 	/** 轨道段角点距中轴的横向距离：轨道两端各向两侧扩 1.25 格。 */
 	private static final double RAIL_CORNER_LATERAL = 1.25;
 
-	/** 全遮挡后延迟剔除的帧数，避免检查点在孔洞间快速移动导致列车闪现。 */
+	/**
+	 * 静态遮挡剔除滞回：连续遮挡达到此时长才隐藏（毫秒）。
+	 * 远距离射线在遮挡方块边缘擦过时，视角微小变化即可使命中状态逐帧翻转，
+	 * 短于此时长的抖动全部滤除，表现为铁轨/装饰稳定可见或稳定隐藏。
+	 */
+	private static final long OCCLUSION_HIDE_MS = 400;
+
+	/** 静态遮挡剔除滞回：已隐藏的物件连续可见达到此时长才恢复渲染（毫秒）。 */
+	private static final long OCCLUSION_SHOW_MS = 200;
+
+	/** 全遮挡后延迟剔除的帧数，避免检查点在孔洞间快速移动导致列车闪现（仅列车路径使用）。 */
 	private static final int OCCLUSION_DELAY_TICKS = 5;
 
 	/** 调试射线采样步长（方块）。 */
@@ -167,8 +178,8 @@ public final class TrainCullingService {
 		occlusionFrames.values().removeIf(state -> frameId - state[1] > 2);
 		cullDecisions.values().removeIf(state -> frameId - state[1] > 2);
 		subPartOcclusion.values().removeIf(state -> frameId - state[1] > 2);
-		staticOcclusion.values().removeIf(state -> frameId - state[1] > 2);
-		railSegmentOcclusion.values().removeIf(state -> frameId - state[1] > 2);
+		staticOcclusion.values().removeIf(state -> frameId - state[2] > 2);
+		railSegmentOcclusion.values().removeIf(state -> frameId - state[2] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
 		framePartIndex = 0;
 		frameComponentsTotal = 0;
@@ -224,10 +235,13 @@ public final class TrainCullingService {
 		return state[0] >= OCCLUSION_DELAY_TICKS;
 	}
 
-	/** 静态物件（轨道/装饰）独立遮挡帧数（key = 方块坐标打包，value = [连续全遮挡帧数, 最后更新帧号]）。 */
-	private final Map<Long, int[]> staticOcclusion = new HashMap<>();
+	/** 静态物件（轨道/装饰）遮挡滞回状态（key = 方块坐标打包，value = [当前判定 0可见/1剔除, 候选起始毫秒, 最后更新帧号]）。 */
+	private final Map<Long, long[]> staticOcclusion = new HashMap<>();
 
-	/** 每帧清理由 getFrameId 判断过期，静态物件同样使用 5 tick 延迟。 */
+	/** 轨道分段独立剔除状态（key = 段中心方块坐标，value 同 {@link #staticOcclusion}）。 */
+	private final Map<Long, long[]> railSegmentOcclusion = new HashMap<>();
+
+	/** 每帧清理由 getFrameId 判断过期，静态物件使用时间滞回（见 {@link #OCCLUSION_HIDE_MS}）。 */
 	public int s1mtr$getFrameId() {
 		return frameId;
 	}
@@ -299,22 +313,63 @@ public final class TrainCullingService {
 	}
 
 	/**
-	 * 静态物件剔除：连续全遮挡达到 5 tick 才剔除，避免检查点抖动导致闪现。
+	 * 静态物件遮挡剔除：带时间滞回——连续遮挡达到 {@link #OCCLUSION_HIDE_MS} 才剔除，
+	 * 已剔除的连续可见达到 {@link #OCCLUSION_SHOW_MS} 才恢复。
+	 * 远距离射线擦过遮挡方块边缘时命中状态会逐帧翻转，短于滞回窗口的抖动全部滤除。
 	 * key 由方块坐标打包，轨道段与装饰方块各自独立累计。
 	 */
 	public boolean s1mtr$shouldCullStatic(long key, boolean visible) {
-		int[] state = staticOcclusion.computeIfAbsent(key, k -> new int[2]);
-		state[1] = frameId;
-		if (visible) {
-			state[0] = 0;
-			return false;
-		}
-		state[0]++;
-		return state[0] >= OCCLUSION_DELAY_TICKS;
+		return s1mtr$occlusionHysteresis(staticOcclusion, key, visible);
 	}
 
-	/** 轨道分段的独立剔除状态（key = 段中心方块坐标，value = [连续全遮挡帧数, 最后更新帧号]）。 */
-	private final Map<Long, int[]> railSegmentOcclusion = new HashMap<>();
+	/**
+	 * 静态遮挡滞回状态机。
+	 * <p>
+	 * state = [当前判定(0 可见 / 1 剔除), 候选起始毫秒(0=无候选), 最后更新帧号]。
+	 * 判定翻转必须持续保持相反状态满窗口时长才生效，期间任一帧回到当前状态即重置候选。
+	 */
+	private boolean s1mtr$occlusionHysteresis(Map<Long, long[]> map, long key, boolean visible) {
+		final long now = Util.getMeasuringTimeMs();
+		final long[] state = map.computeIfAbsent(key, k -> new long[]{0, 0, frameId});
+		state[2] = frameId;
+		final boolean culled = state[0] != 0;
+		long pending = state[1];
+
+		boolean newDecisionVisible;
+		if (visible) {
+			if (!culled) {
+				newDecisionVisible = true;
+				pending = 0;
+			} else {
+				// 已剔除：连续可见满 SHOW_MS 才恢复
+				if (pending == 0) {
+					pending = now;
+				}
+				newDecisionVisible = now - pending >= OCCLUSION_SHOW_MS;
+				if (newDecisionVisible) {
+					pending = 0;
+				}
+			}
+		} else {
+			if (culled) {
+				newDecisionVisible = false;
+				pending = 0;
+			} else {
+				// 当前可见：连续遮挡满 HIDE_MS 才剔除
+				if (pending == 0) {
+					pending = now;
+				}
+				newDecisionVisible = now - pending < OCCLUSION_HIDE_MS;
+				if (!newDecisionVisible) {
+					pending = 0;
+				}
+			}
+		}
+
+		state[0] = newDecisionVisible ? 0 : 1;
+		state[1] = pending;
+		return !newDecisionVisible;
+	}
 
 	/** /s1ray freeze 最近一次冻结的车厢数量。 */
 	private int lastFreezeCarCount;
@@ -322,7 +377,9 @@ public final class TrainCullingService {
 	/**
 	 * 轨道分段剔除：一段取 5 个采样点——模型两端的 4 个角点（每端沿中轴横向 ±{@link #RAIL_CORNER_LATERAL} 格）
 	 * 加段正中央一点。前后端中轴与高度均取自轨道自身的定义参数（MTR 传给 renderRail 的几何），
-	 * 任一点可见即保留该段，五点全遮挡连续 5 tick 才剔除。每段按 blockPos 独立计数，
+	 * 任一点可见即保留该段。每段经 {@link #s1mtr$occlusionHysteresis} 做时间滞回：
+	 * 远距离射线在遮挡方块边缘擦过时命中状态逐帧翻转，滞回窗口内的抖动全部滤除，
+	 * 不会表现为铁轨突然消失/出现。每段按 blockPos 独立判定，
 	 * 使一条长轨道能逐段消失/出现，而不是整条一起弹出。
 	 * <p>
 	 * 参数对应 MTR {@code RailMath.renderSegment} 传给 {@code renderRail} 的前 10 个 double：
@@ -352,14 +409,7 @@ public final class TrainCullingService {
 			}
 		}
 
-		int[] state = railSegmentOcclusion.computeIfAbsent(key, k -> new int[2]);
-		state[1] = frameId;
-		if (visible) {
-			state[0] = 0;
-			return false;
-		}
-		state[0]++;
-		return state[0] >= OCCLUSION_DELAY_TICKS;
+		return s1mtr$occlusionHysteresis(railSegmentOcclusion, key, visible);
 	}
 
 	/**
@@ -1082,6 +1132,8 @@ public final class TrainCullingService {
 	/**
 	 * 单个方块对射线的遮挡量（0 = 不遮挡，1 = 完全遮挡）。
 	 * <ul>
+	 *   <li>{@link S1mtrBlockTags#NO_RAY_OCCLUSION} 标签方块（MTR 屏蔽门/站牌等）：
+	 *       不阻挡射线，零遮挡（0.0）</li>
 	 *   <li>完全不透明方块：立即完全遮挡（1.0）</li>
 	 *   <li>普通玻璃 / 玻璃板：完整透光，零遮挡（0.0）</li>
 	 *   <li>染色玻璃及其他可透光方块（冰、树叶、半砖等）：半遮挡，
@@ -1093,6 +1145,10 @@ public final class TrainCullingService {
 			return 0.0;
 		}
 		net.minecraft.block.Block block = state.getBlock();
+		// MTR 屏蔽门/站牌等特殊方块：由标签标记，射线直接穿过，不参与遮挡。
+		if (state.isIn(S1mtrBlockTags.NO_RAY_OCCLUSION)) {
+			return 0.0;
+		}
 		if (block == Blocks.GLASS || block == Blocks.GLASS_PANE) {
 			return 0.0;
 		}

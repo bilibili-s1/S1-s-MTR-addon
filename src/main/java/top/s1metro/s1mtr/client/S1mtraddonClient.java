@@ -30,6 +30,11 @@ public class S1mtraddonClient implements ClientModInitializer {
 	public void onInitializeClient() {
 		REGISTRY_CLIENT.setupPackets(new Identifier(S1mtraddon.MOD_ID, "packet"));
 
+		// MTR Logo 贴片的 logo 贴图带透明通道，走 cutout 渲染层
+		net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap.INSTANCE.putBlock(
+				top.s1metro.s1mtr.S1mtraddon.MTR_LOGO_BLOCK,
+				net.minecraft.client.render.RenderLayer.getCutout());
+
 		// 万向节点的旋转标记渲染（装了方速时方块不注册，此处也跳过）
 		if (!top.s1metro.s1mtr.mixin.S1mtrMixinPlugin.isFangsuLoaded()) {
 			net.fabricmc.fabric.api.client.rendering.v1.BlockEntityRendererRegistry.register(
@@ -66,8 +71,10 @@ public class S1mtraddonClient implements ClientModInitializer {
 		// /getcarpos：获取最近一辆列车的计算原点与朝向
 		GetCarPosCommand.register();
 
-		// /s1ray：调试射线可视化（始终注册，仅 debugMode=true 时可执行）
-		S1RayCommand.register();
+		// /s1ray：调试射线可视化（仅 debugMode=true 时注册，平时不出现该命令）
+		if (S1mtrConfig.debugMode()) {
+			S1RayCommand.register();
+		}
 
 		// 调试射线渲染（WorldRender 事件，仅当冻结线段非空时绘制）
 		WorldRenderEvents.AFTER_TRANSLUCENT.register(DebugLineRenderer::render);

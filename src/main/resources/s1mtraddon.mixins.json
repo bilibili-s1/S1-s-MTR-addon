@@ -40,7 +40,8 @@
 		"client.BlockUpdateDebugRayMixin",
 		"client.MtrTriangleStatsMixin",
 		"client.DebugHudStatsMixin",
-		"client.StationColorReloadMixin"
+		"client.StationColorReloadMixin",
+		"client.StationColorMarkMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

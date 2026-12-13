@@ -1,0 +1,33 @@
+{
+	"variants": {
+		"facing=north,rotation=0": { "model": "s1mtraddon:block/mtr_logo" },
+		"facing=north,rotation=1": { "model": "s1mtraddon:block/mtr_logo" },
+		"facing=north,rotation=2": { "model": "s1mtraddon:block/mtr_logo" },
+		"facing=north,rotation=3": { "model": "s1mtraddon:block/mtr_logo" },
+
+		"facing=east,rotation=0": { "model": "s1mtraddon:block/mtr_logo", "y": 90, "uvlock": true },
+		"facing=east,rotation=1": { "model": "s1mtraddon:block/mtr_logo", "y": 90, "uvlock": true },
+		"facing=east,rotation=2": { "model": "s1mtraddon:block/mtr_logo", "y": 90, "uvlock": true },
+		"facing=east,rotation=3": { "model": "s1mtraddon:block/mtr_logo", "y": 90, "uvlock": true },
+
+		"facing=south,rotation=0": { "model": "s1mtraddon:block/mtr_logo", "y": 180, "uvlock": true },
+		"facing=south,rotation=1": { "model": "s1mtraddon:block/mtr_logo", "y": 180, "uvlock": true },
+		"facing=south,rotation=2": { "model": "s1mtraddon:block/mtr_logo", "y": 180, "uvlock": true },
+		"facing=south,rotation=3": { "model": "s1mtraddon:block/mtr_logo", "y": 180, "uvlock": true },
+
+		"facing=west,rotation=0": { "model": "s1mtraddon:block/mtr_logo", "y": 270, "uvlock": true },
+		"facing=west,rotation=1": { "model": "s1mtraddon:block/mtr_logo", "y": 270, "uvlock": true },
+		"facing=west,rotation=2": { "model": "s1mtraddon:block/mtr_logo", "y": 270, "uvlock": true },
+		"facing=west,rotation=3": { "model": "s1mtraddon:block/mtr_logo", "y": 270, "uvlock": true },
+
+		"facing=up,rotation=0": { "model": "s1mtraddon:block/mtr_logo_floor" },
+		"facing=up,rotation=1": { "model": "s1mtraddon:block/mtr_logo_floor", "y": 90 },
+		"facing=up,rotation=2": { "model": "s1mtraddon:block/mtr_logo_floor", "y": 180 },
+		"facing=up,rotation=3": { "model": "s1mtraddon:block/mtr_logo_floor", "y": 270 },
+
+		"facing=down,rotation=0": { "model": "s1mtraddon:block/mtr_logo_ceiling" },
+		"facing=down,rotation=1": { "model": "s1mtraddon:block/mtr_logo_ceiling", "y": 90 },
+		"facing=down,rotation=2": { "model": "s1mtraddon:block/mtr_logo_ceiling", "y": 180 },
+		"facing=down,rotation=3": { "model": "s1mtraddon:block/mtr_logo_ceiling", "y": 270 }
+	}
+}

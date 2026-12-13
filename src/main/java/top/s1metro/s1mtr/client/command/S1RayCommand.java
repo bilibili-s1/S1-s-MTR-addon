@@ -10,7 +10,7 @@ import top.s1metro.s1mtr.service.S1mtrConfig;
 import top.s1metro.s1mtr.service.TrainCullingService;
 
 /**
- * /s1ray 调试命令：仅在 {@link S1mtrConfig#debugMode()} 开启时有效。
+ * /s1ray 调试命令：仅在 {@link S1mtrConfig#debugMode()} 开启时注册，平时命令不存在。
  * <ul>
  *   <li>/s1ray freeze：冻结当前所有车厢几何与相机视点，可视化剔除检查点射线。</li>
  *   <li>/s1ray clean：清除所有已冻结的调试射线。</li>
