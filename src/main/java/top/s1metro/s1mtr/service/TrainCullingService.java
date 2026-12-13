@@ -48,6 +48,8 @@ import java.util.Set;
 public final class TrainCullingService {
 
 	private static final double CULL_DIST_SQ = 25000000.0;
+	/** 单条射线最大采样步数；步长会按射线长度自动放大，避免远距离射线吃掉整帧。 */
+	private static final int MAX_RAY_STEPS = 96;
 	/** 默认视锥半角（对应 Minecraft 默认 FOV 70°），仅在读取客户端 FOV 失败时使用。 */
 	private static final double DEFAULT_HALF_FOV_DEG = 35.0;
 	/** 视锥判定的固定安全裕量（度），覆盖动态 FOV（速度/寒风效果）与视角抖动。 */
@@ -827,7 +829,7 @@ public final class TrainCullingService {
 			double dy = camY - y;
 			double dz = camZ - z;
 			double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-			int steps = Math.max(1, (int) (len / RAY_STEP));
+			int steps = Math.max(1, Math.min(MAX_RAY_STEPS, (int) (len / RAY_STEP)));
 			for (int i = 1; i < steps; i++) {
 				out.add(BlockPos.ofFloored(
 						x + dx * i / steps,
@@ -1126,7 +1128,8 @@ public final class TrainCullingService {
 		double dy = camY - y;
 		double dz = camZ - z;
 		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-		int steps = Math.max(1, (int) (len / RAY_STEP));
+		// 步长随距离放大：近距离保持 0.5 格精度，远距离最多 MAX_RAY_STEPS 步。
+		int steps = Math.max(1, Math.min(MAX_RAY_STEPS, (int) (len / RAY_STEP)));
 		double accumulated = 0.0;
 		// 跳过起点所在方块：装饰物件的检查点在自身方块中心，若计入自身会被误判为全遮挡。
 		BlockPos originPos = BlockPos.ofFloored(x, y, z);
