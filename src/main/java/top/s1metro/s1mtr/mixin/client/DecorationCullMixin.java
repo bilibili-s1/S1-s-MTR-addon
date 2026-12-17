@@ -4,13 +4,17 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.VertexConsumerProvider;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.util.math.BlockPos;
+import org.mtr.mapping.holder.Direction;
 import org.mtr.mapping.mapper.BlockEntityExtension;
+import org.mtr.mapping.mapper.DirectionHelper;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.mtr.mod.block.BlockEyeCandy;
+import org.mtr.mod.block.BlockRailwaySign;
 import org.mtr.mod.block.BlockStationNameBase;
+import org.mtr.mod.block.IBlock;
 import top.s1metro.s1mtr.client.render.DecorationGeometryCache;
 import top.s1metro.s1mtr.service.DepthCullingService;
 import top.s1metro.s1mtr.service.S1mtrConfig;
@@ -113,6 +117,29 @@ public abstract class DecorationCullMixin {
 			return;
 		}
 
+		// 多格铁路标牌（指示牌）：只有一端保存了内容，另一端 BE 的 signIds 全空、渲染器不画任何东西；
+		// 有内容的一端由 RenderRailwaySign 绘制整块 0.5*length 宽的标牌，判定盒必须覆盖整块标牌。
+		final double[] signBox;
+		if (blockEntity instanceof BlockRailwaySign.BlockEntity signEntity) {
+			final String[] signIds = signEntity.getSignIds();
+			boolean hasSign = false;
+			if (signIds != null) {
+				for (String signId : signIds) {
+					if (signId != null && !signId.isEmpty()) {
+						hasSign = true;
+						break;
+					}
+				}
+			}
+			if (!hasSign) {
+				// 空端不渲染任何模型/贴图：不参与剔除、不登记调试线框（避免多出一个误导性的估算立方体）
+				return;
+			}
+			signBox = s1mtr$railwaySignBox(signEntity, pos);
+		} else {
+			signBox = null;
+		}
+
 		final int frameSerial = DepthCullingService.get().s1mtr$frameSerial();
 		final Traits traits = s1mtr$traits(this);
 		// 真实渲染包围盒：默认中心 = pos + 0.5（MTR 锚点），半尺寸按渲染器类型
@@ -151,6 +178,10 @@ public abstract class DecorationCullMixin {
 			// 模型真实世界 AABB 优先：俯视时贴图平面不可见但模型伸出方块可见，也不会误剔
 			minX = modelBox[0]; minY = modelBox[1]; minZ = modelBox[2];
 			maxX = modelBox[3]; maxY = modelBox[4]; maxZ = modelBox[5];
+		} else if (signBox != null) {
+			// 多格铁路标牌按整块面板 AABB 判定（关闭调试线框时也生效，避免只按 BE 所在 1 格误剔）
+			minX = signBox[0]; minY = signBox[1]; minZ = signBox[2];
+			maxX = signBox[3]; maxY = signBox[4]; maxZ = signBox[5];
 		} else {
 			minX = cx - half[0]; minY = cy - half[1]; minZ = cz - half[2];
 			maxX = cx + half[0]; maxY = cy + half[1]; maxZ = cz + half[2];
@@ -242,6 +273,73 @@ public abstract class DecorationCullMixin {
 		// 即时渲染上下文：原 render 会同步执行，期间 GraphicsHolder.pop 回落到 1 时清理。
 		if (wireframe) {
 			TextureWireframeService.s1mtr$pushImmediateKey(targetKey);
+		}
+	}
+
+	/**
+	 * 多格铁路标牌（指示牌）整块面板的世界 AABB。
+	 * <p>
+	 * 标牌方块实体只挂在其中一端，但 {@code RenderRailwaySign} 用锚点
+	 * {@code (pos+0.5, pos.y+0.53125, pos+0.5)}，依次
+	 * {@code rotateY(-facing.asRotation()) → rotateZ(180°) → translate(getXStart()/16-0.5, 0, -0.0625-2*SMALL_OFFSET)}
+	 * 绘制局部 {@code x∈[0, 0.5*length]、y∈[0, 0.5]} 的整块面板（跨多格）。
+	 * 这里按同一变换求面板 4 角世界坐标，合并标牌框/立柱高度（y..y+1）并加板厚裕量。
+	 * 不依赖调试贴图采样，关闭调试线框时同样按整块标牌剔除。
+	 */
+	private static double[] s1mtr$railwaySignBox(BlockRailwaySign.BlockEntity sign, BlockPos pos) {
+		try {
+			final org.mtr.mapping.holder.World world = sign.getWorld2();
+			final org.mtr.mapping.holder.BlockState state = world != null
+					? world.getBlockState(sign.getPos2()) : sign.getCachedState2();
+			if (state == null) {
+				return null;
+			}
+			final Object data = state.getBlock().data;
+			if (!(data instanceof BlockRailwaySign block)) {
+				return null;
+			}
+			final Direction facing = IBlock.getStatePropertySafe(state, DirectionHelper.FACING);
+			final double rad = Math.toRadians(-(facing == null ? 0.0F : facing.asRotation()));
+			final double cos = Math.cos(rad);
+			final double sin = Math.sin(rad);
+			final double halfLen = 0.5 * block.length;
+			final double xStart = block.getXStart() / 16.0 - 0.5;
+			// translate 的 z 与面板自身 lz 相加后的净偏移（SMALL_OFFSET = 0.05/16，MTR 用 SMALL_OFFSET * 2）
+			final double zOffset = -0.0625 - 0.05F / 16.0 * 2.0;
+			final double ax = pos.getX() + 0.5;
+			final double ay = pos.getY() + 0.53125;
+			final double az = pos.getZ() + 0.5;
+			double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+			double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+			for (int i = 0; i < 4; i++) {
+				final double lx = (i & 1) == 0 ? 0.0 : halfLen;
+				final double ly = (i & 2) == 0 ? 0.0 : 0.5;
+				// translate → rotateZ(180°)（x/y 取反，z 不变）
+				final double qx = -(lx + xStart);
+				final double qy = -ly;
+				// rotateY(-rot)：x' = x cos + z sin，z' = -x sin + z cos
+				final double x = ax + qx * cos + zOffset * sin;
+				final double y = ay + qy;
+				final double z = az - qx * sin + zOffset * cos;
+				if (x < minX) minX = x;
+				if (x > maxX) maxX = x;
+				if (y < minY) minY = y;
+				if (y > maxY) maxY = y;
+				if (z < minZ) minZ = z;
+				if (z > maxZ) maxZ = z;
+			}
+			// 板厚/框体横向裕量
+			final double pad = 0.15;
+			minX -= pad;
+			maxX += pad;
+			minZ -= pad;
+			maxZ += pad;
+			// 并入标牌框与端柱的整格高度（模型占用 y..y+1）
+			minY = Math.min(minY, pos.getY());
+			maxY = Math.max(maxY, pos.getY() + 1.0);
+			return new double[]{minX, minY, minZ, maxX, maxY, maxZ};
+		} catch (Throwable ignored) {
+			return null;
 		}
 	}
 }
