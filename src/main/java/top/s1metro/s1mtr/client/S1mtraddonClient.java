@@ -12,6 +12,7 @@ import org.mtr.mapping.registry.RegistryClient;
 import top.s1metro.s1mtr.S1mtraddon;
 import top.s1metro.s1mtr.client.command.GetCarPosCommand;
 import top.s1metro.s1mtr.client.command.S1RayCommand;
+import top.s1metro.s1mtr.client.render.DebugDepthOverlay;
 import top.s1metro.s1mtr.client.render.DebugLineRenderer;
 import top.s1metro.s1mtr.service.S1mtrConfig;
 
@@ -78,5 +79,8 @@ public class S1mtraddonClient implements ClientModInitializer {
 
 		// 调试射线渲染（WorldRender 事件，仅当冻结线段非空时绘制）
 		WorldRenderEvents.AFTER_TRANSLUCENT.register(DebugLineRenderer::render);
+
+		// 调试：灰度渲染原始深度缓冲（HUD 叠加层，仅 debugDepthRaw 开启时绘制）
+		DebugDepthOverlay.register();
 	}
 }

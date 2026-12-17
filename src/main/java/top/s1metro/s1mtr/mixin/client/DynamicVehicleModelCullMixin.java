@@ -56,13 +56,13 @@ public abstract class DynamicVehicleModelCullMixin {
 		double cx = anchor[0], cy = anchor[1], cz = anchor[2];
 		TrainCullingService.get().s1mtr$cacheCarAnchor(vehicle.getId(), carNumber, cx, cy, cz);
 
-		// 乘坐列车时，玩家所在那一节强制保留；其余车厢（含同列其他节）照常参与剔除
-		if (TrainCullingService.get().s1mtr$isRiding(vehicle)
+		// 乘坐列车时，玩家所在那一节强制保留；其余车厢（含同列其他节）照常参与剔除（深度模式下全时剔除，不豁免）
+		if (!S1mtrConfig.debugWorldHideMode() && TrainCullingService.get().s1mtr$isRiding(vehicle)
 				&& TrainCullingService.get().s1mtr$getRidingCarNumber(vehicle) == carNumber) {
 			return;
 		}
 
-		if (!S1mtrConfig.trainCullingEnabled()) {
+		if (!S1mtrConfig.trainCullingEnabled() && !S1mtrConfig.debugWorldHideMode()) {
 			return;
 		}
 
@@ -84,12 +84,17 @@ public abstract class DynamicVehicleModelCullMixin {
 		// 1-4 档统一走车厢级判定：4 档检查点由 s1mtr$generateCheckPoints 在车厢内部
 		// 均匀布点（中心 + 头尾 + 角点 + 8 个均匀点），两条渲染路径共享同一帧缓存。
 		// 服务层的 part 级判定代码暂留，便于后续切回逐部件剔除。
+		// 用 DynamicVehicleModel.render 压入的真实模型部件盒 + 渲染矩阵判定，
+		// 与车身主体路径同口径，不再用估算车厢盒（贴车屏外时估算盒会误判可见）
+		final java.util.List<double[]> modelBoxes = TrainCullingService.s1mtr$currentModelBoxes();
+		final org.joml.Matrix4f modelToWorld = TrainCullingService.s1mtr$currentModelMatrix();
 		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
 				cx, cy, cz, precision,
 				geometry == null ? 0.0 : geometry.length,
 				geometry == null ? 0.0 : geometry.width,
 				geometry == null ? null : geometry.head,
-				geometry == null ? null : geometry.tail)) {
+				geometry == null ? null : geometry.tail,
+				modelBoxes, modelToWorld)) {
 			TrainCullingService.get().s1mtr$countCancelledComponent();
 			ci.cancel();
 		}

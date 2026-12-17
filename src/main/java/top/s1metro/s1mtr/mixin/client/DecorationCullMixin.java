@@ -9,41 +9,86 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import top.s1metro.s1mtr.service.S1mtrBlockTags;
+import org.mtr.mod.block.BlockEyeCandy;
+import org.mtr.mod.block.BlockStationNameBase;
+import top.s1metro.s1mtr.client.render.DecorationGeometryCache;
+import top.s1metro.s1mtr.service.DepthCullingService;
 import top.s1metro.s1mtr.service.S1mtrConfig;
+import top.s1metro.s1mtr.service.TextureWireframeService;
 import top.s1metro.s1mtr.service.TrainCullingService;
 
+import java.util.List;
+
 /**
- * MTR 装饰物件（信号机、站牌、站名、显示屏等方块实体）遮挡剔除。
+ * MTR 装饰物件（信号机、站牌、站名、PIDS 显示屏、屏蔽门/安全门、时钟等方块实体）遮挡剔除。
  * <p>
  * 所有 MTR 装饰渲染统一经 {@code org.mtr.mapping.mapper.BlockEntityRenderer.render} 的
- * final 方法进入，在此按方块实体做视锥 + 遮挡判定，5 tick 延迟避免闪现。
+ * final 方法进入，在此按方块实体做视锥 + 遮挡判定，时间滞回避免闪现。
  * <p>
- * 按渲染内容分两类处理：
- * <ul>
- *   <li><b>文字/贴图类</b>（站名、PIDS、铁路牌、路线牌、时钟）：字形与贴图平面常常伸出
- *       方块包围盒，单点或包围盒判定都可能把屏幕边缘仍可见的文字整体剔除，表现为
- *       “站名突然出现”。这类不做剔除，交给原版渲染距离与视锥。</li>
- *   <li><b>标签豁免</b>：带 {@code s1mtraddon:no_ray_occlusion} 标签的方块（屏蔽门、
- *       玻璃护栏、站牌等）不参与剔除，与渲染器类名分流互补，避免遗漏。</li>
- *   <li><b>模型类</b>（信号机、电梯面板/按钮、发车钥匙机等其余装饰方块）：
- *       用方块包围盒的 8 角 + 正中央共 9 点判定，避免模型外沿伸出中心点时被误剔除。</li>
- * </ul>
+ * <b>真实渲染位置</b>：MTR 装饰模型的锚点是方块中心 {@code pos + 0.5}（见
+ * {@code RenderPSDAPGDoor.render} 里 {@code new StoredMatrixTransformations(pos.x+0.5, ...)}），
+ * 模型再沿朝向旋转、按类型延伸到方块外。旧实现用方块 AABB {@code pos .. pos+1} 的 8 角判定，
+ * 采样点全落在方块边缘，门板/文字平面伸到方块外或缩在中心时会被墙面误判为全遮挡——
+ * 表现为"按方块边缘剔除而非真实模型位置"。这里改为以真实锚点为中心、按渲染器类型的
+ * 实际模型尺寸构造包围盒，采样点落在模型真实占据的空间里。
+ * <p>
+ * 各类型的半尺寸（格）按 MTR 模型用途给出，宁可略大（多渲染）也不误剔屏幕边缘仍可见的部件。
  */
 @Mixin(org.mtr.mapping.mapper.BlockEntityRenderer.class)
 public abstract class DecorationCullMixin {
 
-	/** 文字/贴图类渲染器简单类名（MTR 站名、显示屏、各种牌子、时钟），不做剔除。 */
-	private static boolean s1mtr$isTextOverlayRenderer(Object renderer) {
-		String name = renderer.getClass().getName();
-		return name.contains("RenderStationName")
-				|| name.contains("RenderPIDS")
-				|| name.contains("RenderRailwaySign")
-				|| name.contains("RenderRouteSign")
-				|| name.contains("RenderRouteBase")
-				|| name.contains("RenderClock")
-				|| name.contains("RenderPSD")
-				|| name.contains("RenderAPG");
+	/** 渲染器类型特征缓存（按类名匹配一次即缓存，懒初始化避免静态初始化代码进入 mixin <clinit>）。 */
+	private static volatile java.util.concurrent.ConcurrentHashMap<Class<?>, Traits> s1mtr$traitsCache;
+
+	private static final class Traits {
+		final double[] half;
+		final boolean flatPanel;
+		final String rendererName;
+
+		Traits(double[] half, boolean flatPanel, String rendererName) {
+			this.half = half;
+			this.flatPanel = flatPanel;
+			this.rendererName = rendererName;
+		}
+	}
+
+	/**
+	 * 取渲染器类型特征（旧实现每帧每个装饰方块都做多次 Class.getName + contains 并 new double[3]，
+	 * 场景装饰多时成为持续 GC 来源）。
+	 */
+	private static Traits s1mtr$traits(Object renderer) {
+		final Class<?> type = renderer.getClass();
+		java.util.concurrent.ConcurrentHashMap<Class<?>, Traits> cache = s1mtr$traitsCache;
+		if (cache == null) {
+			cache = new java.util.concurrent.ConcurrentHashMap<>();
+			s1mtr$traitsCache = cache;
+		}
+		Traits traits = cache.get(type);
+		if (traits == null) {
+			final String name = type.getName();
+			final double[] half;
+			// 屏蔽门/安全门：门体高 2 格，沿轨道方向每格一节（模型 36×18 像素等）
+			if (name.contains("RenderPSDAPGDoor") || name.contains("RenderPSDTop") || name.contains("RenderAPGGlass")) {
+				half = new double[] {0.6, 1.0, 0.6};
+			} else if (name.contains("RenderStationName") || name.contains("RenderPIDS")
+					|| name.contains("RenderRailwaySign") || name.contains("RenderRoute")
+					|| name.contains("RenderClock")) {
+				// 站名 / PIDS / 路线牌 / 铁路牌 / 时钟：文字或贴图平面，贴墙展开，覆盖略超出方块
+				half = new double[] {0.5, 0.6, 0.5};
+			} else if (name.contains("RenderSignal")) {
+				// 信号灯（含臂板信号机）：竖直灯柱较高
+				half = new double[] {0.5, 0.9, 0.5};
+			} else {
+				// 其余装饰（电梯面板/按钮、发车钥匙机等）：默认覆盖整个方块
+				half = new double[] {0.5, 0.5, 0.5};
+			}
+			final boolean flatPanel = name.contains("RenderStationName") || name.contains("RenderPIDS")
+					|| name.contains("RenderRailwaySign") || name.contains("RenderRoute")
+					|| name.contains("RenderClock");
+			traits = new Traits(half, flatPanel, name);
+			cache.putIfAbsent(type, traits);
+		}
+		return traits;
 	}
 
 	@Inject(
@@ -56,30 +101,147 @@ public abstract class DecorationCullMixin {
 			BlockEntityExtension blockEntity, float tickDelta, MatrixStack matrices,
 			VertexConsumerProvider vertexConsumers, int light, int overlay, CallbackInfo ci
 	) {
-		if (!S1mtrConfig.trainCullingEnabled() || blockEntity == null) {
+		if (blockEntity == null) {
 			return;
 		}
-		// 文字/贴图类不剔除：渲染范围与方块包围盒不对应，剔除会造成站名/显示屏突然消失。
-		if (s1mtr$isTextOverlayRenderer(this)) {
+		final boolean hideMode = S1mtrConfig.debugWorldHideMode();
+		if (!S1mtrConfig.trainCullingEnabled() && !S1mtrConfig.debugWorldMode()) {
 			return;
 		}
 		BlockPos pos = blockEntity.getPos();
 		if (pos == null) {
 			return;
 		}
-		// 屏蔽门/站牌等特殊方块不参与剔除：这类方块用不透明模型承载文字或动态贴图，
-		// 由标签统一标记，命中后直接放行，避免与渲染器类名分流产生遗漏。
-		MinecraftClient client = MinecraftClient.getInstance();
-		if (client.world != null && client.world.getBlockState(pos).isIn(S1mtrBlockTags.NO_RAY_OCCLUSION)) {
+
+		final int frameSerial = DepthCullingService.get().s1mtr$frameSerial();
+		final Traits traits = s1mtr$traits(this);
+		// 真实渲染包围盒：默认中心 = pos + 0.5（MTR 锚点），半尺寸按渲染器类型
+		final double[] half = traits.half;
+		double cx = pos.getX() + 0.5;
+		double cy = pos.getY() + 0.5;
+		double cz = pos.getZ() + 0.5;
+		// 延迟渲染锚点解析用的实际 initialTranslate（与 RenderStationNameBase / RenderEyeCandy 同口径）
+		double anchorX = cx;
+		double anchorY = cy;
+		double anchorZ = cz;
+		// 装饰物件（EyeCandy）：手动 translate 偏移跟随 + 预制体真实渲染几何分析
+		double[] modelBox = null;
+		boolean unresolvedModel = false;
+		if (blockEntity instanceof BlockEyeCandy.BlockEntity eyeCandy) {
+			// RenderEyeCandy 初始锚点 = (x+0.5, y, z+0.5)，translate 在变换 lambda 内
+			anchorY = pos.getY();
+			cx += eyeCandy.getTranslateX();
+			cy = pos.getY() + eyeCandy.getTranslateY() + 0.5;
+			cz += eyeCandy.getTranslateZ();
+			modelBox = DecorationGeometryCache.s1mtr$getEyeCandyWorldBox(eyeCandy, pos, frameSerial);
+			final String modelId = eyeCandy.getModelId();
+			unresolvedModel = modelBox == null && modelId != null && !modelId.isEmpty();
+		} else if (blockEntity instanceof BlockStationNameBase.BlockEntityBase stationName) {
+			// RenderStationNameBase 初始锚点含 entity.yOffset，判定盒跟随手动 Y 偏移
+			anchorY = pos.getY() + 0.5 + stationName.yOffset;
+			cy = anchorY;
+		}
+		final double minX;
+		final double minY;
+		final double minZ;
+		final double maxX;
+		final double maxY;
+		final double maxZ;
+		if (modelBox != null) {
+			// 模型真实世界 AABB 优先：俯视时贴图平面不可见但模型伸出方块可见，也不会误剔
+			minX = modelBox[0]; minY = modelBox[1]; minZ = modelBox[2];
+			maxX = modelBox[3]; maxY = modelBox[4]; maxZ = modelBox[5];
+		} else {
+			minX = cx - half[0]; minY = cy - half[1]; minZ = cz - half[2];
+			maxX = cx + half[0]; maxY = cy + half[1]; maxZ = cz + half[2];
+		}
+
+		// 调试线框/贴图采样目标先登记：真实贴图平面（标牌/PIDS/站名/指示贴图等）在渲染阶段截获，
+		// 本帧还没采到时用估算的锚点包围盒兜底。
+		final long targetKey = TrainCullingService.s1mtr$packBlockPos(pos.getX(), pos.getY(), pos.getZ());
+		final boolean wireframe = S1mtrConfig.debugGeometryEnabled();
+		final String label;
+		final List<double[][]> planes;
+		if (wireframe) {
+			label = "decor " + pos.getX() + "," + pos.getY() + "," + pos.getZ();
+			TextureWireframeService.s1mtr$registerTarget(targetKey, anchorX, anchorY, anchorZ, traits.rendererName);
+			TextureWireframeService.s1mtr$prune(frameSerial);
+			planes = TextureWireframeService.s1mtr$getPlanes(targetKey);
+		} else {
+			// 非调试时无需构造标签字符串/查询贴图平面
+			label = null;
+			planes = null;
+		}
+
+		// 深度模式（0 档 + 灰度深度图）：装饰/屏蔽门/动态文字全时剔除（只留世界空间线框），跳过可见性判定；
+		// 非深度模式照常按剔除逻辑判定（剔除总开关关闭时仅登记线框、不剔除）。
+		final boolean culled;
+		if (hideMode) {
+			culled = true;
+		} else if (S1mtrConfig.trainCullingEnabled()) {
+			// 可见性判定：物件锚点盒 8 角 + 中心共 9 点，任一点可见即保留（射线/DDA 模式）；
+			// 已采到真实贴图平面的，平面角点同样参与判定（模型本身与贴图任一部分露出都不剔除）。
+			// 带 modelId 的装饰模型几何尚未就绪（资源未加载/捕获失败）时 fail-open，绝不拿估算小盒误剔大模型。
+			boolean visible = unresolvedModel
+					|| TrainCullingService.get().s1mtr$isWorldBoxVisible(minX, minY, minZ, maxX, maxY, maxZ);
+			if (!visible && planes != null && !planes.isEmpty()) {
+				outer:
+				for (double[][] plane : planes) {
+					// 采样 4 角 + 中心 + 4 条边中点：跨多格的标牌/站名可能只有中间一段从遮挡物后露出，
+					// 只测角点会把整块可见的标牌判为全遮挡。
+					final double mx = (plane[0][0] + plane[2][0]) * 0.5;
+					final double my = (plane[0][1] + plane[2][1]) * 0.5;
+					final double mz = (plane[0][2] + plane[2][2]) * 0.5;
+					final double[][] samples = {
+							plane[0], plane[1], plane[2], plane[3],
+							{mx, my, mz},
+							{(plane[0][0] + plane[1][0]) * 0.5, (plane[0][1] + plane[1][1]) * 0.5, (plane[0][2] + plane[1][2]) * 0.5},
+							{(plane[1][0] + plane[2][0]) * 0.5, (plane[1][1] + plane[2][1]) * 0.5, (plane[1][2] + plane[2][2]) * 0.5},
+							{(plane[2][0] + plane[3][0]) * 0.5, (plane[2][1] + plane[3][1]) * 0.5, (plane[2][2] + plane[3][2]) * 0.5},
+							{(plane[3][0] + plane[0][0]) * 0.5, (plane[3][1] + plane[0][1]) * 0.5, (plane[3][2] + plane[0][2]) * 0.5}
+					};
+					for (double[] p : samples) {
+						if (TrainCullingService.get().s1mtr$isWorldPointVisible(p[0], p[1], p[2])) {
+							visible = true;
+							break outer;
+						}
+					}
+				}
+			}
+			culled = TrainCullingService.get().s1mtr$shouldCullStatic(targetKey, visible);
+		} else {
+			culled = false;
+		}
+
+		// 调试线框：立体装饰（EyeCandy/门/信号灯等）始终画本体包围盒 + 真实贴图平面外框；
+		// 纯平面渲染器（标牌/站名/PIDS 等）采到真实平面后只画真实平面，不再叠方块估算盒；
+		// 尚未采到平面时全部回退到估算锚点盒兜底。
+		if (wireframe) {
+			final boolean hasPlanes = planes != null && !planes.isEmpty();
+			final boolean flatPanel = traits.flatPanel;
+			if (!(flatPanel && hasPlanes)) {
+				TrainCullingService.get().s1mtr$addDebugBox(
+						TrainCullingService.s1mtr$boxCorners(minX, minY, minZ, maxX, maxY, maxZ),
+						label, culled, false);
+			}
+			if (planes != null) {
+				boolean first = true;
+				for (double[][] plane : planes) {
+					// 只有绘制了本体盒时才用空 label 避免重复标注；纯平面模式下标注挂到第一个平面。
+					final String planeLabel = (flatPanel && first) ? label : "";
+					first = false;
+					TrainCullingService.get().s1mtr$addDebugBox(plane, planeLabel, culled, false);
+				}
+			}
+		}
+
+		if (culled) {
+			ci.cancel();
 			return;
 		}
-		// 模型类：方块包围盒 8 角 + 中心，任一点可见即保留。
-		boolean visible = TrainCullingService.get().s1mtr$isWorldBoxVisible(
-				pos.getX(), pos.getY(), pos.getZ(),
-				pos.getX() + 1.0, pos.getY() + 1.0, pos.getZ() + 1.0);
-		long key = TrainCullingService.s1mtr$packBlockPos(pos.getX(), pos.getY(), pos.getZ());
-		if (TrainCullingService.get().s1mtr$shouldCullStatic(key, visible)) {
-			ci.cancel();
+		// 即时渲染上下文：原 render 会同步执行，期间 GraphicsHolder.pop 回落到 1 时清理。
+		if (wireframe) {
+			TextureWireframeService.s1mtr$pushImmediateKey(targetKey);
 		}
 	}
 }

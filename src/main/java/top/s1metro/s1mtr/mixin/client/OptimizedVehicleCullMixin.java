@@ -28,6 +28,8 @@ import top.s1metro.s1mtr.service.TrainCullingService;
 @Mixin(VehicleResource.class)
 public abstract class OptimizedVehicleCullMixin {
 
+	private static long lastMissingLogMs = 0L;
+
 	@Inject(
 			method = "queue(Lorg/mtr/mod/render/StoredMatrixTransformations;Lorg/mtr/mod/data/VehicleExtension;IIIZ)V",
 			at = @At("HEAD"),
@@ -39,11 +41,11 @@ public abstract class OptimizedVehicleCullMixin {
 			int carNumber, int carCount, int light, boolean doorsClosed,
 			CallbackInfo ci
 	) {
-		if (!S1mtrConfig.trainCullingEnabled()) {
+		if (!S1mtrConfig.trainCullingEnabled() && !S1mtrConfig.debugWorldHideMode()) {
 			return;
 		}
-		// 乘坐列车时也要参与剔除；仅玩家所在那一节强制保留。
-		if (TrainCullingService.get().s1mtr$isRiding(vehicle)
+		// 乘坐列车时也要参与剔除；仅玩家所在那一节强制保留（深度模式下全时剔除，不再豁免）
+		if (!S1mtrConfig.debugWorldHideMode() && TrainCullingService.get().s1mtr$isRiding(vehicle)
 				&& TrainCullingService.get().s1mtr$getRidingCarNumber(vehicle) == carNumber) {
 			return;
 		}
@@ -73,12 +75,24 @@ public abstract class OptimizedVehicleCullMixin {
 
 		TrainCullingService.CarGeometry geometry = TrainCullingService.s1mtr$getCarGeometry(vehicle, carNumber);
 		long carKey = vehicle.getId() * 65536L + carNumber;
+		// 判定用真实 MTR 模型部件包围盒 + 本车厢实际渲染矩阵，不再拿示意线框/估算车厢盒当依据
+		final java.util.List<double[]> modelBoxes = TrainCullingService.s1mtr$getCarModelBoxes(
+				(org.mtr.mod.resource.VehicleResource) (Object) this, carNumber, carCount);
+		final org.joml.Matrix4f modelToWorld = TrainCullingService.s1mtr$getCarWorldMatrix(storedMatrixTransformations);
+		final long dbgNow = System.currentTimeMillis();
+		if ((modelBoxes == null || modelToWorld == null) && dbgNow - lastMissingLogMs > 800L) {
+			lastMissingLogMs = dbgNow;
+			top.s1metro.s1mtr.S1mtraddon.LOGGER.info("[s1cull] missing model data: boxes={} matrix={} car={}/{} useDefaultOffset={}",
+					modelBoxes == null ? "null" : modelBoxes.size(), modelToWorld,
+					carNumber, carCount, storedMatrixTransformations != null && storedMatrixTransformations.useDefaultOffset);
+		}
 		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
 				cx, cy, cz, S1mtrConfig.trainCullingPrecision(),
 				geometry == null ? 0.0 : geometry.length,
 				geometry == null ? 0.0 : geometry.width,
 				geometry == null ? null : geometry.head,
-				geometry == null ? null : geometry.tail)) {
+				geometry == null ? null : geometry.tail,
+				modelBoxes, modelToWorld)) {
 			ci.cancel();
 		}
 	}

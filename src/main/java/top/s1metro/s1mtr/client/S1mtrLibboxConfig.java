@@ -56,20 +56,59 @@ public final class S1mtrLibboxConfig {
 				value -> S1mtrConfig.get().trainCullingEnabled = value);
 		final ConfigSpec.Row cullingRow = page.last();
 
+		page.toggle("trainCullingHighPerf",
+				UiText.translate("gui.s1mtr.config.train_culling_high_perf"),
+				UiText.translate("gui.s1mtr.config.train_culling_high_perf.tooltip"),
+				S1mtrConfig.trainCullingHighPerf(), false,
+				value -> S1mtrConfig.get().trainCullingHighPerf = value);
+		page.last().requires(cullingRow);
+
 		page.sliderOnly("trainCullingPrecision",
 				UiText.translate("gui.s1mtr.config.train_culling_precision"),
 				UiText.translate("gui.s1mtr.config.train_culling_precision.tooltip"),
 				S1mtrConfig.trainCullingPrecision(), 1, 4, 1,
 				value -> S1mtrConfig.get().trainCullingPrecision = value)
 				.last()
-				.requires(cullingRow)
-				.tooltipWhen(4, UiText.translate("gui.s1mtr.config.train_culling_precision.tier4"));
+				.requires(cullingRow);
 
-		page.toggle("debugMode",
+		// 调试选项单独一个标签页
+		final ConfigSpec.Page debugPage = spec.page(UiText.translate("gui.s1mtr.config.debug_mode"));
+
+		debugPage.toggle("debugMode",
 				UiText.translate("gui.s1mtr.config.debug_mode"),
 				UiText.translate("gui.s1mtr.config.debug_mode.tooltip"),
 				S1mtrConfig.debugMode(), false,
 				value -> S1mtrConfig.get().debugMode = value);
+
+		debugPage.toggle("debugDepthRaw",
+				UiText.translate("gui.s1mtr.config.debug_depth_raw"),
+				UiText.translate("gui.s1mtr.config.debug_depth_raw.tooltip"),
+				S1mtrConfig.debugDepthRaw(), false,
+				value -> S1mtrConfig.get().debugDepthRaw = value);
+
+		debugPage.toggle("debugObstructedWireframe",
+				UiText.translate("gui.s1mtr.config.debug_obstructed_wireframe"),
+				UiText.translate("gui.s1mtr.config.debug_obstructed_wireframe.tooltip"),
+				S1mtrConfig.debugObstructedWireframe(), false,
+				value -> S1mtrConfig.get().debugObstructedWireframe = value);
+
+		debugPage.toggle("debugInvertRender",
+				UiText.translate("gui.s1mtr.config.debug_invert_render"),
+				UiText.translate("gui.s1mtr.config.debug_invert_render.tooltip"),
+				S1mtrConfig.debugInvertRender(), false,
+				value -> S1mtrConfig.get().debugInvertRender = value);
+
+		debugPage.toggle("debugSilhouetteMode",
+				UiText.translate("gui.s1mtr.config.debug_silhouette_mode"),
+				UiText.translate("gui.s1mtr.config.debug_silhouette_mode.tooltip"),
+				S1mtrConfig.debugSilhouetteMode(), false,
+				value -> S1mtrConfig.get().debugSilhouetteMode = value);
+
+		debugPage.sliderOnly("debugPrecision",
+				UiText.translate("gui.s1mtr.config.debug_precision"),
+				UiText.translate("gui.s1mtr.config.debug_precision.tooltip"),
+				S1mtrConfig.debugPrecision(), 0, 4, 1,
+				value -> S1mtrConfig.get().debugPrecision = value);
 
 		return spec;
 	}

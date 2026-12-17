@@ -3,6 +3,7 @@ package top.s1metro.s1mtr.mixin.client;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.Camera;
 import net.minecraft.util.math.Vec3d;
+import org.joml.Matrix4f;
 import org.mtr.mod.data.VehicleExtension;
 import org.mtr.mod.render.StoredMatrixTransformations;
 import org.mtr.mod.resource.VehicleResource;
@@ -19,7 +20,12 @@ import top.s1metro.s1mtr.service.TrainCullingService;
  * <p>
  * 所有档位统一跟随所属车厢的剔除缓存结果，与车身主体/附属部件同口径，
  * 避免车厢可见但转向架因自身检查点被遮挡而单独消失。
- * 玩家乘坐的车厢（useDefaultOffset=false）跳过。
+ * <p>
+ * 注意 queueBogie 的签名是 {@code (bogieIndex, st, vehicle, light)}，并没有 carNumber：
+ * 转向架的 st 锚点在 bogie 位置（车厢中心 ±8.5 格），而判定盒是整节车厢模型。
+ * 因此这里先用 bogie 世界坐标反查所属车厢（{@link TrainCullingService#s1mtr$matchBogieCar}），
+ * 再用“车厢中心矩阵 + 车厢判定盒 + 车厢 carKey”参与判定，与车身共用同一份结果，
+ * 绝不拿 bogie 锚点另起一个假车厢、假标识符。
  */
 @Mixin(VehicleResource.class)
 public abstract class BogieCullMixin {
@@ -33,10 +39,10 @@ public abstract class BogieCullMixin {
 			int bogieIndex,
 			StoredMatrixTransformations storedMatrixTransformations,
 			VehicleExtension vehicle,
-			int carNumber,
+			int light,
 			CallbackInfo ci
 	) {
-		if (!S1mtrConfig.trainCullingEnabled()) {
+		if (!S1mtrConfig.trainCullingEnabled() && !S1mtrConfig.debugWorldHideMode()) {
 			return;
 		}
 
@@ -47,9 +53,15 @@ public abstract class BogieCullMixin {
 			return;
 		}
 
-		// 乘坐列车时，玩家所在那一节的转向架强制保留
-		if (TrainCullingService.s1mtr$isRiding(vehicle)
-				&& TrainCullingService.s1mtr$getRidingCarNumber(vehicle) == carNumber) {
+		// 深度模式（0 档全时隐藏）下转向架也直接剔除
+		if (S1mtrConfig.debugWorldHideMode()) {
+			ci.cancel();
+			return;
+		}
+
+		// 乘坐列车时 st 是相机相对坐标（useDefaultOffset=false），无法从 bogie 位置反查车厢号；
+		// 保持原行为不在这里剔除（玩家所在车厢本就应保留），避免错配车厢或产生假判定。
+		if (storedMatrixTransformations == null || !storedMatrixTransformations.useDefaultOffset) {
 			return;
 		}
 
@@ -63,26 +75,38 @@ public abstract class BogieCullMixin {
 		}
 		Vec3d camPos = camera.getPos();
 
-		long carKey = vehicle.getId() * 65536L + carNumber;
-		int precision = S1mtrConfig.trainCullingPrecision();
+		// queueBogie 的 st 的 initialTranslate 就是该转向架的世界渲染位置
+		final double bogieX = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
+		final double bogieY = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY();
+		final double bogieZ = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
 
-		// 跟随车厢剔除结果（按帧缓存，与车身主体/附属部件共享）
-		double initialX = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateX();
-		double initialY = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateY();
-		double initialZ = ((StoredMatrixTransformationsAccessor) storedMatrixTransformations).s1mtr$getInitialTranslateZ();
-		double[] anchor = TrainCullingService.s1mtr$resolveWorldAnchor(
-				storedMatrixTransformations, vehicle, carNumber, initialX, initialY, initialZ);
-		if (anchor == null) {
+		final TrainCullingService.BogieCarMatch match = TrainCullingService.s1mtr$matchBogieCar(vehicle, bogieX, bogieY, bogieZ);
+		if (match == null) {
+			// 无法确定所属车厢：保守不剔
 			return;
 		}
-		double cx = anchor[0], cy = anchor[1], cz = anchor[2];
-		TrainCullingService.CarGeometry geometry = TrainCullingService.s1mtr$getCarGeometry(vehicle, carNumber);
+		final int carNumber = match.carNumber;
+		final TrainCullingService.CarGeometry geometry = match.geometry;
+
+		// 车厢渲染中心 = bogie 渲染位置 + 几何偏移（与车身 st 锚点同口径）
+		final double cx = bogieX + match.offsetX;
+		final double cy = bogieY + match.offsetY + 2.0;
+		final double cz = bogieZ + match.offsetZ;
+		TrainCullingService.get().s1mtr$cacheCarAnchor(vehicle.getId(), carNumber, cx, cy, cz);
+
+		final long carKey = vehicle.getId() * 65536L + carNumber;
+		final int precision = S1mtrConfig.trainCullingPrecision();
+		final java.util.List<double[]> modelBoxes = TrainCullingService.s1mtr$getCarModelBoxes(
+				(VehicleResource) (Object) this, carNumber, match.carCount);
+		// 把 bogie 矩阵平移到车厢中心：T(offset) * M_bogie = T(车厢中心) * R，与车身渲染矩阵同口径
+		final Matrix4f bogieMatrix = TrainCullingService.s1mtr$getCarWorldMatrix(storedMatrixTransformations);
+		final Matrix4f modelToWorld = bogieMatrix == null ? null
+				: new Matrix4f().translation((float) match.offsetX, (float) match.offsetY, (float) match.offsetZ).mul(bogieMatrix);
+
 		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
 				cx, cy, cz, precision,
-				geometry == null ? 0.0 : geometry.length,
-				geometry == null ? 0.0 : geometry.width,
-				geometry == null ? null : geometry.head,
-				geometry == null ? null : geometry.tail)) {
+				geometry.length, geometry.width, geometry.head, geometry.tail,
+				modelBoxes, modelToWorld)) {
 			ci.cancel();
 		}
 	}
