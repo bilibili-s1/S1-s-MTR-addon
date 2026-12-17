@@ -303,6 +303,7 @@ public final class TrainCullingService {
 		subPartOcclusion.values().removeIf(state -> frameId - state[1] > 2);
 		staticOcclusion.values().removeIf(state -> frameId - state[2] > 2);
 		railSegmentOcclusion.values().removeIf(state -> frameId - state[2] > 2);
+		liftOcclusion.values().removeIf(state -> frameId - state[2] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
 		framePartIndex = 0;
 		frameComponentsTotal = 0;
@@ -370,6 +371,17 @@ public final class TrainCullingService {
 
 	/** 轨道分段独立剔除状态（key = 段中心方块坐标，value 同 {@link #staticOcclusion}）。 */
 	private final Map<Long, long[]> railSegmentOcclusion = new HashMap<>();
+
+	/** 电梯轿厢遮挡滞回状态（key = lift id，value 同 {@link #staticOcclusion}）。 */
+	private final Map<Long, long[]> liftOcclusion = new HashMap<>();
+
+	/** 电梯轿厢是否应剔除（滞回与装饰/轨道同口径：持续遮挡 250ms 才隐藏，可见即时恢复）。 */
+	public boolean s1mtr$shouldCullLift(long liftId, boolean visible) {
+		if (!S1mtrConfig.trainCullingEnabled()) {
+			return false;
+		}
+		return s1mtr$occlusionHysteresis(liftOcclusion, liftId, visible);
+	}
 
 	/** 每帧清理由 getFrameId 判断过期，静态物件使用时间滞回（见 {@link #OCCLUSION_HIDE_MS}）。 */
 	public int s1mtr$getFrameId() {

@@ -138,7 +138,7 @@ public final class DebugDepthOverlay {
 	 * 列车 ID 缩短为 5 位：取 vehicleId 的高位异或低位再转 36 进制取前 5 位，
 	 * 保留区分度的同时避免标签过长。与原长 ID 一一派生，便于对照。
 	 */
-	private static String shortVehicleId(long vehicleId) {
+	public static String shortVehicleId(long vehicleId) {
 		long mixed = vehicleId ^ (vehicleId >>> 32);
 		mixed = mixed * 0x9E3779B97F4A7C15L;
 		mixed = mixed ^ (mixed >>> 28);

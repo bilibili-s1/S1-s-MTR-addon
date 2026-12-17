@@ -34,6 +34,7 @@
 		"client.VehicleResourceAccessor",
 		"client.OptimizedVehicleCullMixin",
 		"client.BogieCullMixin",
+		"client.LiftCullMixin",
 		"client.ConnectionCullMixin",
 		"client.RailCullMixin",
 		"client.DecorationCullMixin",
