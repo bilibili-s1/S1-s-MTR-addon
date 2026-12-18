@@ -56,6 +56,17 @@
 		"mtr:clock",
 		"mtr:clock_pole",
 		"mtr:logo",
-		"s1mtraddon:mtr_logo"
+		"s1mtraddon:mtr_logo",
+		"mtr:lift_door_1",
+		"mtr:lift_door_odd_1",
+		"mtr:lift_panel_even_1",
+		"mtr:lift_panel_even_2",
+		"mtr:lift_panel_odd_1",
+		"mtr:lift_panel_odd_2",
+		"mtr:lift_buttons_1",
+		"mtr:lift_track_1",
+		"mtr:lift_track_horizontal_1",
+		"mtr:lift_track_diagonal_1",
+		"mtr:lift_track_floor_1"
 	]
 }

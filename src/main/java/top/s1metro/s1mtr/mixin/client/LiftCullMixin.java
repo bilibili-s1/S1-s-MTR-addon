@@ -110,12 +110,14 @@ public abstract class LiftCullMixin {
 			}
 			s1mtr$POS_CACHE.put(lift.getId(), pr);
 
-			// 与 ModelLift1 真实局部坐标同口径（见 ModelLift1.render / ModelTrainBase.baseTransform）：
-			// RenderLifts 传入 (round(height*2), round(width), round(depth))；模型在 stored 变换后
-			// 再 baseTransform translate(0,-1.5,0)，yaw 旋转 + Rx(π) 把局部负 y 翻到世界正上方。
-			// 局部 x/z 外轮廓 = (格数/2 - 0.125)（角/边件内缩 2px），门框固定 ±1.0，门扇滑开后
-			// 外缘 = 0.75 + 12*clamp(doorValue/0.75,0,1) px/16；z 单面 -D/2..D/2-0.125、双面 ±D/2；
-			// y 从地板 -1.5+1/16 到顶棚 -1.5 - H2/2 - 1/16。
+			// 以 Dump2 实测的“完整 MTR 管线在 yaw=0 时相对锚点的输出坐标”为基准：
+			// 完整管线 = T(锚点)·Ry(yaw+π)·Rx(π)·T(0,-1.5,0)·模型局部，
+			// 其中 Ry(yaw+π)·Rx(π)·T(0,-1.5,0) = Ry(yaw)·[Ry(π)·Rx(π)·T(0,-1.5,0)]，
+			// 括号内即 yaw=0 的输出。故盒直接写 post-transform 结果、矩阵只乘 Ry(pr.yaw)。
+			// RenderLifts 传入 (round(height*2), round(width), round(depth))；局部 x/z 外轮廓 =
+			// (格数/2 - 0.125)（角/边件内缩 2px），门框固定 ±1.0，门扇滑开后外缘 =
+			// 0.75 + 12*clamp(doorValue/0.75,0,1) px/16；z 单面 -D/2..D/2-0.125、双面 ±D/2；
+			// y 从地板 -1/16 到顶棚 H2/2 + 1/16（baseTransform 的 -1.5 已在实测输出中抵消）。
 			final int widthBlocks = Math.max(1, (int) Math.round(lift.getWidth()));
 			final int depthBlocks = Math.max(1, (int) Math.round(lift.getDepth()));
 			final int heightHalfBlocks = Math.max(4, (int) Math.round(lift.getHeight() * 2));
@@ -123,8 +125,8 @@ public abstract class LiftCullMixin {
 			final double halfX = Math.max(Math.max(widthBlocks * 0.5 - 0.125, 1.0), 0.75 + doorSlide);
 			final double halfZ = depthBlocks * 0.5;
 			final double zMax = lift.getIsDoubleSided() ? halfZ : halfZ - 0.125;
-			final double yMin = -1.5 - heightHalfBlocks * 0.5 - 0.0625;
-			final double yMax = -1.5 + 0.0625;
+			final double yMin = -0.0625;
+			final double yMax = heightHalfBlocks * 0.5 + 0.0625;
 			final double eps = 0.01;
 			final double w = widthBlocks;
 			final double d = depthBlocks;
@@ -134,8 +136,7 @@ public abstract class LiftCullMixin {
 			final float pz = (float) pr.position.z;
 			final Matrix4f matrix = new Matrix4f()
 					.translation(px, py, pz)
-					.rotateY((float) (pr.yaw + Math.PI))
-					.rotateX((float) Math.PI);
+					.rotateY((float) pr.yaw);
 
 			final boolean riding = VehicleRidingMovement.isRiding(lift.getId());
 			final boolean culled;
