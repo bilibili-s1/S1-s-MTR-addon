@@ -105,7 +105,7 @@ public abstract class DecorationCullMixin {
 			} else if (name.contains("RenderDriverKeyDispenser")) {
 				movableKind = DecorationMovableGeometry.KIND_KEY_DISPENSER;
 			} else if (name.contains("RenderPSDTop")) {
-				movableKind = DecorationMovableGeometry.KIND_PSD_TOP_END;
+				movableKind = DecorationMovableGeometry.KIND_PSD_TOP;
 			} else {
 				movableKind = DecorationMovableGeometry.KIND_NONE;
 			}
@@ -162,16 +162,12 @@ public abstract class DecorationCullMixin {
 
 		final int frameSerial = DepthCullingService.get().s1mtr$frameSerial();
 		final Traits traits = s1mtr$traits(this);
-		// 装饰方块中的可动部件（门扇/信号机臂板/钟针/钥匙机）按当前动画状态算世界判定盒；
+		// 装饰方块中的可动部件（门扇/信号机臂板/钟针/钥匙机）与屏蔽门顶盖按当前状态算世界判定盒（可多个）；
 		// 返回空数组表示该方块实体本帧不绘制任何内容（如三格电梯门中间格），直接跳过。
-		final double[] movableBox = DecorationMovableGeometry.s1mtr$getMovableBox(blockEntity, this, traits.movableKind);
-		if (movableBox != null && movableBox.length == 0) {
+		final double[][] movableBoxes = DecorationMovableGeometry.s1mtr$getMovableBoxes(blockEntity, this, traits.movableKind);
+		if (movableBoxes != null && movableBoxes.length == 0) {
 			return;
 		}
-		// 玻璃尾部（RenderPSDTop 尾端端盖）：主体是普通方块模型（原版方块剔除覆盖），
-		// BE 只画顶盖格内的弧形端盖，不参与本模组剔除，只按真实顶盖格登记调试线框。
-		final boolean psdTopEnd = movableBox != null
-				&& traits.movableKind == DecorationMovableGeometry.KIND_PSD_TOP_END;
 		// 真实渲染包围盒：默认中心 = pos + 0.5（MTR 锚点），半尺寸按渲染器类型
 		final double[] half = traits.half;
 		double cx = pos.getX() + 0.5;
@@ -198,27 +194,21 @@ public abstract class DecorationCullMixin {
 			anchorY = pos.getY() + 0.5 + stationName.yOffset;
 			cy = anchorY;
 		}
-		final double minX;
-		final double minY;
-		final double minZ;
-		final double maxX;
-		final double maxY;
-		final double maxZ;
+		final double[][] boxes;
 		if (modelBox != null) {
 			// 模型真实世界 AABB 优先：俯视时贴图平面不可见但模型伸出方块可见，也不会误剔
-			minX = modelBox[0]; minY = modelBox[1]; minZ = modelBox[2];
-			maxX = modelBox[3]; maxY = modelBox[4]; maxZ = modelBox[5];
+			boxes = new double[][]{modelBox};
 		} else if (signBox != null) {
 			// 多格铁路标牌按整块面板 AABB 判定（关闭调试线框时也生效，避免只按 BE 所在 1 格误剔）
-			minX = signBox[0]; minY = signBox[1]; minZ = signBox[2];
-			maxX = signBox[3]; maxY = signBox[4]; maxZ = signBox[5];
-		} else if (movableBox != null) {
-			// 可动部件按动画实时位置判定（门扇滑开/臂板转动/指针旋转后仍贴合真实渲染位置）
-			minX = movableBox[0]; minY = movableBox[1]; minZ = movableBox[2];
-			maxX = movableBox[3]; maxY = movableBox[4]; maxZ = movableBox[5];
+			boxes = new double[][]{signBox};
+		} else if (movableBoxes != null) {
+			// 可动部件/屏蔽门顶盖按实时位置判定（门扇滑开/臂板转动/指针旋转后仍贴合真实渲染位置）
+			boxes = movableBoxes;
 		} else {
-			minX = cx - half[0]; minY = cy - half[1]; minZ = cz - half[2];
-			maxX = cx + half[0]; maxY = cy + half[1]; maxZ = cz + half[2];
+			boxes = new double[][]{{
+					cx - half[0], cy - half[1], cz - half[2],
+					cx + half[0], cy + half[1], cz + half[2]
+			}};
 		}
 
 		// 调试线框/贴图采样目标先登记：真实贴图平面（标牌/PIDS/站名/指示贴图等）在渲染阶段截获，
@@ -231,8 +221,8 @@ public abstract class DecorationCullMixin {
 			label = "decor " + pos.getX() + "," + pos.getY() + "," + pos.getZ();
 			TextureWireframeService.s1mtr$registerTarget(targetKey, anchorX, anchorY, anchorZ, traits.rendererName);
 			TextureWireframeService.s1mtr$prune(frameSerial);
-			// 可动部件已有按当前动画实时计算的几何盒，不再用上一帧的贴图平面缓存（会滞后于门扇/臂板/指针）
-			planes = movableBox != null ? null : TextureWireframeService.s1mtr$getPlanes(targetKey);
+			// 可动部件/屏蔽门顶盖已有按实时几何计算的判定盒，不再用上一帧的贴图平面缓存
+			planes = movableBoxes != null ? null : TextureWireframeService.s1mtr$getPlanes(targetKey);
 		} else {
 			// 非调试时无需构造标签字符串/查询贴图平面
 			label = null;
@@ -242,16 +232,21 @@ public abstract class DecorationCullMixin {
 		// 深度模式（0 档 + 灰度深度图）：装饰/屏蔽门/动态文字全时剔除（只留世界空间线框），跳过可见性判定；
 		// 非深度模式照常按剔除逻辑判定（剔除总开关关闭时仅登记线框、不剔除）。
 		final boolean culled;
-		if (psdTopEnd) {
-			culled = false;
-		} else if (hideMode) {
+		if (hideMode) {
 			culled = true;
 		} else if (S1mtrConfig.trainCullingEnabled()) {
-			// 可见性判定：物件锚点盒 8 角 + 中心共 9 点，任一点可见即保留（射线/DDA 模式）；
+			// 可见性判定：每个判定盒 8 角 + 中心共 9 点，任一盒任一点可见即保留（射线/DDA 模式）；
 			// 已采到真实贴图平面的，平面角点同样参与判定（模型本身与贴图任一部分露出都不剔除）。
 			// 带 modelId 的装饰模型几何尚未就绪（资源未加载/捕获失败）时 fail-open，绝不拿估算小盒误剔大模型。
-			boolean visible = unresolvedModel
-					|| TrainCullingService.get().s1mtr$isWorldBoxVisible(minX, minY, minZ, maxX, maxY, maxZ);
+			boolean visible = unresolvedModel;
+			if (!visible) {
+				for (double[] box : boxes) {
+					if (TrainCullingService.get().s1mtr$isWorldBoxVisible(box[0], box[1], box[2], box[3], box[4], box[5])) {
+						visible = true;
+						break;
+					}
+				}
+			}
 			if (!visible && planes != null && !planes.isEmpty()) {
 				outer:
 				for (double[][] plane : planes) {
@@ -288,9 +283,14 @@ public abstract class DecorationCullMixin {
 			final boolean hasPlanes = planes != null && !planes.isEmpty();
 			final boolean flatPanel = traits.flatPanel;
 			if (!(flatPanel && hasPlanes)) {
-				TrainCullingService.get().s1mtr$addDebugBox(
-						TrainCullingService.s1mtr$boxCorners(minX, minY, minZ, maxX, maxY, maxZ),
-						label, culled, false);
+				boolean firstBox = true;
+				for (double[] box : boxes) {
+					// 多盒（屏蔽门幕墙+吊板）只在第一个盒上标注，避免标签重复重叠
+					TrainCullingService.get().s1mtr$addDebugBox(
+							TrainCullingService.s1mtr$boxCorners(box[0], box[1], box[2], box[3], box[4], box[5]),
+							firstBox ? label : "", culled, false);
+					firstBox = false;
+				}
 			}
 			if (planes != null) {
 				boolean first = true;

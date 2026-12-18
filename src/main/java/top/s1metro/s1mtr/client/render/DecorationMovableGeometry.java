@@ -35,17 +35,18 @@ import top.s1metro.s1mtr.mixin.client.PSDAPGDoorRenderAccessor;
  */
 public final class DecorationMovableGeometry {
 
-	/** 渲染器类型：非可动部件 / 门 / 臂板信号机 / 时钟 / 钥匙机 / 玻璃尾部顶盖端盖。 */
+	/** 渲染器类型：非可动部件 / 门 / 臂板信号机 / 时钟 / 钥匙机 / 屏蔽门顶盖（吊板）。 */
 	public static final int KIND_NONE = 0;
 	public static final int KIND_DOOR = 1;
 	public static final int KIND_SEMAPHORE = 2;
 	public static final int KIND_CLOCK = 3;
 	public static final int KIND_KEY_DISPENSER = 4;
-	/** RenderPSDTop 的玻璃尾端（下方为 BlockPSDGlassEnd、air_left/air_right、非 persistent）：只算端盖这一格。 */
-	public static final int KIND_PSD_TOP_END = 5;
+	/** RenderPSDTop：正常屏蔽门给「幕墙 + 吊板」两个盒，玻璃尾端给一个 3 格高整箱。 */
+	public static final int KIND_PSD_TOP = 5;
 
 	/** 渲染器本身不绘制任何内容（如三格电梯门中间格），调用方应直接跳过。 */
 	public static final double[] EMPTY = new double[0];
+	public static final double[][] EMPTY_BOXES = new double[0][];
 
 	private static final double EPS = 0.02;
 
@@ -73,14 +74,37 @@ public final class DecorationMovableGeometry {
 					return s1mtr$clockBox(blockEntity);
 				case KIND_KEY_DISPENSER:
 					return s1mtr$keyDispenserBox(blockEntity);
-				case KIND_PSD_TOP_END:
-					return s1mtr$psdTopEndBox(blockEntity);
 				default:
 					return null;
 			}
 		} catch (Throwable ignored) {
 			return null;
 		}
+	}
+
+	/**
+	 * 计算某装饰方块实体需要参与可见性判定/线框显示的判定盒（可多个）。
+	 *
+	 * @return {@code null} 表示该渲染器没有专门几何（走原有估算盒）；
+	 *         {@link #EMPTY_BOXES} 表示该方块实体本帧什么都不绘制（跳过剔除/线框）；
+	 *         否则每个元素为 {@code {minX, minY, minZ, maxX, maxY, maxZ}}。
+	 */
+	public static double[][] s1mtr$getMovableBoxes(BlockEntityExtension blockEntity, Object renderer, int kind) {
+		if (kind == KIND_NONE) {
+			return null;
+		}
+		if (kind == KIND_PSD_TOP) {
+			try {
+				return s1mtr$psdTopBoxes(blockEntity);
+			} catch (Throwable ignored) {
+				return null;
+			}
+		}
+		final double[] box = s1mtr$getMovableBox(blockEntity, renderer, kind);
+		if (box == null) {
+			return null;
+		}
+		return box.length == 0 ? EMPTY_BOXES : new double[][]{box};
 	}
 
 	/* ================= 屏蔽门 / 安全门 / 电梯门 ================= */
@@ -332,18 +356,19 @@ public final class DecorationMovableGeometry {
 		return new double[]{cx - half, cy - half, cz - half, cx + half, cy + half, cz + half};
 	}
 
-	/* ================= 玻璃尾部顶盖端盖（RenderPSDTop 尾端） ================= */
+	/* ================= 屏蔽门顶盖（RenderPSDTop）：正常两盒 / 玻璃尾端一个 3 格整箱 ================= */
 
 	/**
-	 * 只处理玻璃尾部：下方为 {@code BlockPSDGlassEnd} 且该侧悬空时，{@code BlockPSDTop} 状态带
-	 * {@code air_left/air_right} 且非 persistent，MTR 的 {@code RenderPSDTop.renderAdditionalUnmodified}
-	 * 只在顶盖这一格内画弧形端盖（{@code psd_top.png}，本地 y∈[0,1]）和色带延伸段，
-	 * 水平最多探出方块约 {@code E=1/(√2·16)≈0.044} 格，不向下延伸。
-	 * <p>
-	 * 非尾端的顶盖/门顶/普通玻璃顶（无 air_left/air_right 或 persistent）返回 {@code null}，
-	 * 保持原有估算盒不变，避免影响其它类型。
+	 * {@code RenderPSDTop} 所在方块是屏蔽门列最上面一格（吊板/顶盖），其下方两格是幕墙
+	 * （玻璃/门，y-2..y）。
+	 * <ul>
+	 *   <li><b>正常屏蔽门</b>：返回两个盒——上面的吊板格（y..y+1）与下面的幕墙两格（y-2..y）；</li>
+	 *   <li><b>玻璃尾端</b>（下方为 {@code BlockPSDGlassEnd} 且该侧悬空，即 {@code air_left/air_right}
+	 *       且非 persistent）：保留一个完整剔除箱，覆盖整个 3 格高尾端结构（y-2..y+1），
+	 *       水平外扩 {@code 1/(√2·16)+EPS} 以包含 MTR 画的弧形端盖。</li>
+	 * </ul>
 	 */
-	private static double[] s1mtr$psdTopEndBox(BlockEntityExtension blockEntity) {
+	private static double[][] s1mtr$psdTopBoxes(BlockEntityExtension blockEntity) {
 		if (!(blockEntity instanceof BlockPSDTop.BlockEntity)) {
 			return null;
 		}
@@ -351,19 +376,25 @@ public final class DecorationMovableGeometry {
 		if (state == null) {
 			return null;
 		}
+		final BlockPos pos = blockEntity.getPos();
 		final boolean airLeft = IBlock.getStatePropertySafe(state, BlockPSDTop.AIR_LEFT);
 		final boolean airRight = IBlock.getStatePropertySafe(state, BlockPSDTop.AIR_RIGHT);
 		final boolean persistent = IBlock.getStatePropertySafe(state, BlockPSDTop.PERSISTENT) != BlockPSDTop.EnumPersistent.NONE;
-		if (persistent || (!airLeft && !airRight)) {
-			return null;
+		if (!persistent && (airLeft || airRight)) {
+			// 玻璃尾端：一个完整剔除箱，3 格高（幕墙尾端 2 格 + 顶盖 1 格）
+			final double margin = 1.0 / (Math.sqrt(2.0) * 16.0) + EPS;
+			return new double[][]{{
+					pos.getX() - margin, pos.getY() - 2.0, pos.getZ() - margin,
+					pos.getX() + 1.0 + margin, pos.getY() + 1.0, pos.getZ() + 1.0 + margin
+			}};
 		}
-		final BlockPos pos = blockEntity.getPos();
-		// 端盖与色带延伸在朝向系内水平范围约 [-0.5-E, 0.5]、垂直 [0,1]；
-		// 对称外扩后与朝向无关，直接取顶盖方块这一格（y..y+1）水平加裕量。
-		final double margin = 1.0 / (Math.sqrt(2.0) * 16.0) + EPS;
-		return new double[]{
-				pos.getX() - margin, pos.getY(), pos.getZ() - margin,
-				pos.getX() + 1.0 + margin, pos.getY() + 1.0, pos.getZ() + 1.0 + margin
+		// 正常屏蔽门：上面的吊板（BE 所在格 y..y+1）+ 下面的幕墙（两格 y-2..y）
+		final double cx = pos.getX() + 0.5;
+		final double cz = pos.getZ() + 0.5;
+		final double half = 0.6;
+		return new double[][]{
+				{cx - half, pos.getY(), cz - half, cx + half, pos.getY() + 1.0, cz + half},
+				{cx - half, pos.getY() - 2.0, cz - half, cx + half, pos.getY(), cz + half}
 		};
 	}
 
