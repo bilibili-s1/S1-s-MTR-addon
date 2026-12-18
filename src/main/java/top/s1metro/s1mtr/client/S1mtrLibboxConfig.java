@@ -71,44 +71,50 @@ public final class S1mtrLibboxConfig {
 				.last()
 				.requires(cullingRow);
 
-		// 调试选项单独一个标签页：仅调试启动（DebugMode.active()，与 Libbox 同一判据）时可改；
-		// 普通启动下页面只留一行提示，所有调试开关不暴露、不生效（config.json 里旧值也被忽略）。
-		if (!S1mtrConfig.debugMode()) {
-			spec.page(UiText.translate("gui.s1mtr.config.debug_mode"))
-					.text(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
-			return spec;
-		}
+		// 调试选项单独一个标签页：非调试启动时开关仍然可见，但整页被 enabledWhen 禁用
+		// （控件置灰、点击无效，悬停提示怎么开启）—— 用的是 Libbox 1.0.30 的行级谓词。
 		final ConfigSpec.Page debugPage = spec.page(UiText.translate("gui.s1mtr.config.debug_mode"));
+		final java.util.function.Supplier<Boolean> debugGate = S1mtrConfig::debugMode;
 
 		debugPage.toggle("debugDepthRaw",
 				UiText.translate("gui.s1mtr.config.debug_depth_raw"),
 				UiText.translate("gui.s1mtr.config.debug_depth_raw.tooltip"),
 				S1mtrConfig.debugDepthRaw(), false,
-				value -> S1mtrConfig.get().debugDepthRaw = value);
+				value -> S1mtrConfig.get().debugDepthRaw = value)
+				.last().enabledWhen(debugGate)
+				.disabledTip(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
 
 		debugPage.toggle("debugObstructedWireframe",
 				UiText.translate("gui.s1mtr.config.debug_obstructed_wireframe"),
 				UiText.translate("gui.s1mtr.config.debug_obstructed_wireframe.tooltip"),
 				S1mtrConfig.debugObstructedWireframe(), false,
-				value -> S1mtrConfig.get().debugObstructedWireframe = value);
+				value -> S1mtrConfig.get().debugObstructedWireframe = value)
+				.last().enabledWhen(debugGate)
+				.disabledTip(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
 
 		debugPage.toggle("debugInvertRender",
 				UiText.translate("gui.s1mtr.config.debug_invert_render"),
 				UiText.translate("gui.s1mtr.config.debug_invert_render.tooltip"),
 				S1mtrConfig.debugInvertRender(), false,
-				value -> S1mtrConfig.get().debugInvertRender = value);
+				value -> S1mtrConfig.get().debugInvertRender = value)
+				.last().enabledWhen(debugGate)
+				.disabledTip(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
 
 		debugPage.toggle("debugSilhouetteMode",
 				UiText.translate("gui.s1mtr.config.debug_silhouette_mode"),
 				UiText.translate("gui.s1mtr.config.debug_silhouette_mode.tooltip"),
 				S1mtrConfig.debugSilhouetteMode(), false,
-				value -> S1mtrConfig.get().debugSilhouetteMode = value);
+				value -> S1mtrConfig.get().debugSilhouetteMode = value)
+				.last().enabledWhen(debugGate)
+				.disabledTip(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
 
 		debugPage.sliderOnly("debugPrecision",
 				UiText.translate("gui.s1mtr.config.debug_precision"),
 				UiText.translate("gui.s1mtr.config.debug_precision.tooltip"),
 				S1mtrConfig.debugPrecision(), 0, 4, 1,
-				value -> S1mtrConfig.get().debugPrecision = value);
+				value -> S1mtrConfig.get().debugPrecision = value)
+				.last().enabledWhen(debugGate)
+				.disabledTip(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
 
 		return spec;
 	}
