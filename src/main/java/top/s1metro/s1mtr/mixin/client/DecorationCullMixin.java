@@ -94,7 +94,7 @@ public abstract class DecorationCullMixin {
 			final boolean flatPanel = name.contains("RenderStationName") || name.contains("RenderPIDS")
 					|| name.contains("RenderRailwaySign") || name.contains("RenderRoute")
 					|| name.contains("RenderClock");
-			// 含可动部件 / BE 局部几何的渲染器：按真实渲染内容算判定盒（静态方块本体交给原版剔除）
+			// 含可动部件的渲染器：按动画实时几何算判定盒（静态方块本体交给原版剔除）
 			final int movableKind;
 			if (name.contains("RenderPSDAPGDoor")) {
 				movableKind = DecorationMovableGeometry.KIND_DOOR;
@@ -104,10 +104,6 @@ public abstract class DecorationCullMixin {
 				movableKind = DecorationMovableGeometry.KIND_CLOCK;
 			} else if (name.contains("RenderDriverKeyDispenser")) {
 				movableKind = DecorationMovableGeometry.KIND_KEY_DISPENSER;
-			} else if (name.contains("RenderPSDTop")) {
-				movableKind = DecorationMovableGeometry.KIND_PSD_TOP;
-			} else if (name.contains("RenderAPGGlass")) {
-				movableKind = DecorationMovableGeometry.KIND_APG_GLASS;
 			} else {
 				movableKind = DecorationMovableGeometry.KIND_NONE;
 			}
@@ -164,15 +160,10 @@ public abstract class DecorationCullMixin {
 
 		final int frameSerial = DepthCullingService.get().s1mtr$frameSerial();
 		final Traits traits = s1mtr$traits(this);
-		// 装饰方块中的可动部件 / BE 局部几何（门扇/信号机臂板/钟针/钥匙机/PSD 顶盖/APG 玻璃）
-		// 按当前状态算世界判定盒；返回空数组表示该方块实体本帧不绘制任何内容（如三格电梯门中间格、
-		// APG 玻璃下半格），补 tick 后直接取消渲染器调用。
+		// 装饰方块中的可动部件（门扇/信号机臂板/钟针/钥匙机）按当前动画状态算世界判定盒；
+		// 返回空数组表示该方块实体本帧不绘制任何内容（如三格电梯门中间格），直接跳过。
 		final double[] movableBox = DecorationMovableGeometry.s1mtr$getMovableBox(blockEntity, this, traits.movableKind);
 		if (movableBox != null && movableBox.length == 0) {
-			if (blockEntity instanceof BlockPSDAPGDoorBase.BlockEntityBase door) {
-				door.tick(tickDelta);
-			}
-			ci.cancel();
 			return;
 		}
 		// 真实渲染包围盒：默认中心 = pos + 0.5（MTR 锚点），半尺寸按渲染器类型
