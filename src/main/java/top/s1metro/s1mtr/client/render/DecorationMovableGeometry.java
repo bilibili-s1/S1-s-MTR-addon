@@ -1,17 +1,29 @@
 package top.s1metro.s1mtr.client.render;
 
 import net.minecraft.util.math.BlockPos;
+import org.mtr.core.data.Lift;
 import org.mtr.mapping.holder.BlockState;
 import org.mtr.mapping.holder.Direction;
 import org.mtr.mapping.holder.World;
 import org.mtr.mapping.mapper.BlockEntityExtension;
 import org.mtr.mapping.mapper.DirectionHelper;
 import org.mtr.mapping.mapper.WorldHelper;
+import org.mtr.mod.Init;
 import org.mtr.mod.block.BlockClock;
+import org.mtr.mod.block.BlockLiftButtons;
+import org.mtr.mod.block.BlockLiftPanelBase;
+import org.mtr.mod.block.BlockLiftPanelEven2;
+import org.mtr.mod.block.BlockLiftPanelOdd1;
+import org.mtr.mod.block.BlockLiftPanelOdd2;
+import org.mtr.mod.block.BlockLiftTrackFloor;
+import org.mtr.mod.block.BlockPSDAPGDoorBase;
 import org.mtr.mod.block.BlockPSDTop;
 import org.mtr.mod.block.BlockSignalBase;
 import org.mtr.mod.block.BlockSignalSemaphoreBase;
 import org.mtr.mod.block.IBlock;
+import org.mtr.mod.block.TripleHorizontalBlock;
+import org.mtr.mod.client.MinecraftClientData;
+import top.s1metro.s1mtr.mixin.client.PSDAPGDoorRenderAccessor;
 
 /**
  * 装饰方块「可动部件」与「屏蔽门高转角」的实时世界判定盒。
@@ -38,6 +50,12 @@ public final class DecorationMovableGeometry {
 	public static final int KIND_KEY_DISPENSER = 4;
 	/** RenderPSDTop：仅玻璃尾端高转角返回一个 3 格高整箱，其余返回 null（不参与剔除）。 */
 	public static final int KIND_PSD_TOP = 5;
+	/** RenderPSDAPGDoor：仅电梯门（type 3/4）返回门扇实时盒，PSD/APG 类型（0/1/2）不参与。 */
+	public static final int KIND_LIFT_DOOR = 6;
+	/** RenderLiftPanel：多格楼层指示面板（仅带 trackPosition 的 BE 绘制整块面板）。 */
+	public static final int KIND_LIFT_PANEL = 7;
+	/** RenderLiftButtons：电梯按钮（按钮 + 上方楼层显示）。 */
+	public static final int KIND_LIFT_BUTTONS = 8;
 
 	/** 渲染器本帧不绘制任何内容时返回的空盒哨兵。 */
 	public static final double[] EMPTY = new double[0];
@@ -67,6 +85,12 @@ public final class DecorationMovableGeometry {
 					return s1mtr$clockBox(blockEntity);
 				case KIND_KEY_DISPENSER:
 					return s1mtr$keyDispenserBox(blockEntity);
+				case KIND_LIFT_DOOR:
+					return s1mtr$liftDoorBox(blockEntity, renderer);
+				case KIND_LIFT_PANEL:
+					return s1mtr$liftPanelBox(blockEntity);
+				case KIND_LIFT_BUTTONS:
+					return s1mtr$liftButtonsBox(blockEntity);
 				default:
 					return null;
 			}
@@ -246,6 +270,190 @@ public final class DecorationMovableGeometry {
 				pos.getX() - margin, pos.getY() - 2.0, pos.getZ() - margin,
 				pos.getX() + 1.0 + margin, pos.getY() + 1.0, pos.getZ() + 1.0 + margin
 		}};
+	}
+
+	/* ================= 电梯门（RenderPSDAPGDoor type 3/4） ================= */
+
+	/**
+	 * 电梯门门扇（{@code RenderPSDAPGDoor} type 3 = LIFT_DOOR_EVEN_1 / type 4 = LIFT_DOOR_ODD_1）。
+	 * <p>
+	 * 变换：锚点 {@code (pos+0.5, pos.y, pos+0.5)} → {@code Ry(-facing.asRotation())} → {@code Rx(180)}；
+	 * 再按门开度沿局部 x 平移 {@code open * (side ? -1 : 1)}（type 4 另加 {@code side ? 0.5 : -0.5}），
+	 * 绘制 {@code MODEL_LIFT_LEFT/RIGHT}（x 分别 [-0.5,0.25] / [-0.25,0.5]，y[0,1]，z[0.375,0.5]），
+	 * 上半格未解锁时另画锁定小盒（x 再偏移 ±0.125，y[0.25,0.625]）。
+	 * type 4 的中间格（CENTER）不绘制任何内容，返回 {@link #EMPTY}。
+	 */
+	private static double[] s1mtr$liftDoorBox(BlockEntityExtension blockEntity, Object renderer) {
+		if (!(blockEntity instanceof BlockPSDAPGDoorBase.BlockEntityBase door)) {
+			return null;
+		}
+		if (!(renderer instanceof PSDAPGDoorRenderAccessor accessor)) {
+			return null;
+		}
+		final int type = accessor.s1mtr$getDoorType();
+		if (type != 3 && type != 4) {
+			// PSD / APG 门（0/1/2）不参与本模组剔除
+			return null;
+		}
+		final BlockState state = blockEntity.getCachedState2();
+		if (state == null) {
+			return null;
+		}
+		if (type == 4 && IBlock.getStatePropertySafe(state, TripleHorizontalBlock.CENTER)) {
+			return EMPTY;
+		}
+		final BlockPos pos = blockEntity.getPos();
+		final Direction facing = IBlock.getStatePropertySafe(state, BlockPSDAPGDoorBase.FACING);
+		final boolean side = IBlock.getStatePropertySafe(state, BlockPSDAPGDoorBase.SIDE) == IBlock.EnumSide.RIGHT;
+		final boolean half = IBlock.getStatePropertySafe(state, BlockPSDAPGDoorBase.HALF) == IBlock.DoubleBlockHalf.UPPER;
+		final boolean unlocked = IBlock.getStatePropertySafe(state, BlockPSDAPGDoorBase.UNLOCKED);
+		final double open = Math.min(door.getDoorValue(), 0.75);
+		double shift = open * (side ? -1.0 : 1.0);
+		if (type == 4) {
+			shift += side ? 0.5 : -0.5;
+		}
+		double xMin = shift + (side ? -0.25 : -0.5);
+		double xMax = shift + (side ? 0.5 : 0.25);
+		if (half && !unlocked) {
+			final double lockShift = side ? 0.125 : -0.125;
+			xMin = Math.min(xMin, shift + lockShift - 0.1875);
+			xMax = Math.max(xMax, shift + lockShift + 0.1875);
+		}
+		final double theta = Math.toRadians(-(facing == null ? 0.0F : facing.asRotation()));
+		final double cos = Math.cos(theta);
+		final double sin = Math.sin(theta);
+		final double ax = pos.getX() + 0.5;
+		final double ay = pos.getY();
+		final double az = pos.getZ() + 0.5;
+		final double[] box = initBox();
+		for (int c = 0; c < 8; c++) {
+			final double lx = (c & 1) == 0 ? xMin : xMax;
+			final double ly = (c & 2) == 0 ? 0.0 : 1.0;
+			final double lz = (c & 4) == 0 ? 0.375 : 0.5;
+			include(box, ax + lx * cos + lz * sin, ay + ly, az - lx * sin + lz * cos);
+		}
+		return finishBox(box, EPS);
+	}
+
+	/* ================= 电梯楼层指示面板（RenderLiftPanel） ================= */
+
+	/**
+	 * 多格楼层指示面板：只有带 {@code trackPosition} 且被某部电梯引用的 BE 才由
+	 * {@code RenderLiftPanel} 绘制整块面板（2 格 even / 3 格 odd），其余 BE 什么都不画。
+	 * <p>
+	 * 变换：锚点 {@code (pos+0.5, pos.y, pos+0.5)} → {@code Ry(-facing.asRotation())} →
+	 * {@code T(isOdd ? -1 : -0.5, 0, 0)} → {@code Rz(180)} → {@code T(0, 0, dz)}，
+	 * 其中 {@code dz = (isFlat ? 0.4375 : 0.25) - 2*SMALL_OFFSET}（SMALL_OFFSET = 0.05/16）。
+	 * 绘制内容（楼层号文字/箭头/滚动显示）局部 x∈[-0.75, 0.75]、y∈[-0.56375, -0.125]（Rz 后 y 取正），
+	 * 合并 tx 后覆盖整块面板并沿 facing 方向偏移 dz。
+	 */
+	private static double[] s1mtr$liftPanelBox(BlockEntityExtension blockEntity) {
+		if (!(blockEntity instanceof BlockLiftPanelBase.BlockEntityBase panel)) {
+			return null;
+		}
+		final World world = blockEntity.getWorld2();
+		if (world == null) {
+			return EMPTY;
+		}
+		final org.mtr.mapping.holder.BlockPos trackPosition = panel.getTrackPosition();
+		if (trackPosition == null || !(world.getBlockState(trackPosition).getBlock().data instanceof BlockLiftTrackFloor)) {
+			return EMPTY;
+		}
+		boolean hasLift = false;
+		final org.mtr.core.data.Position floorPosition = Init.blockPosToPosition(trackPosition);
+		for (Lift checkLift : MinecraftClientData.getInstance().lifts) {
+			if (checkLift.getFloorIndex(floorPosition) >= 0) {
+				hasLift = true;
+				break;
+			}
+		}
+		if (!hasLift) {
+			return EMPTY;
+		}
+		final BlockState state = blockEntity.getCachedState2();
+		if (state == null) {
+			return null;
+		}
+		final Object blockData = state.getBlock().data;
+		final boolean isOdd = blockData instanceof BlockLiftPanelOdd1 || blockData instanceof BlockLiftPanelOdd2;
+		final boolean isFlat = blockData instanceof BlockLiftPanelEven2 || blockData instanceof BlockLiftPanelOdd2;
+		final Direction facing = IBlock.getStatePropertySafe(state, DirectionHelper.FACING);
+		final BlockPos pos = blockEntity.getPos();
+		final double tx = isOdd ? -1.0 : -0.5;
+		final double dz = (isFlat ? 0.4375 : 0.25) - 0.05 / 16.0 * 2.0;
+		// Rz(180) 后：x' = tx - lx（lx∈[-0.75,0.75]），y' = -ly（ly∈[-0.56375,-0.125]）
+		return s1mtr$facingLocalBox(pos, facing,
+				tx - 0.75, tx + 0.75,
+				0.125, 0.56375,
+				dz - 0.03, dz + 0.03);
+	}
+
+	/* ================= 电梯按钮（RenderLiftButtons） ================= */
+
+	/**
+	 * 电梯按钮方块：BE 绘制下/上按钮平面与上方楼层显示（最多 2 部电梯）。
+	 * 没有任何电梯引用其 trackPositions 时什么都不画（返回 {@link #EMPTY}）。
+	 * <p>
+	 * 变换：锚点 {@code (pos+0.5, pos.y, pos+0.5)} → {@code Ry(-facing.asRotation())} →
+	 * {@code T(0, 0, 0.4375 - SMALL_OFFSET)}；按钮平面局部 x∈[-0.09375,0.09375]、
+	 * y∈[0.03125,0.46875]；楼层显示经 {@code Rz(180)+T(-w/2,0,0)} 后局部 x∈[-w/2,w/2]
+	 * （w = 1 部 0.25 / 2 部 0.375）、y∈[0.53125,0.9375]，深度再减 SMALL_OFFSET。
+	 */
+	private static double[] s1mtr$liftButtonsBox(BlockEntityExtension blockEntity) {
+		if (!(blockEntity instanceof BlockLiftButtons.BlockEntity buttons)) {
+			return null;
+		}
+		final World world = blockEntity.getWorld2();
+		if (world == null) {
+			return EMPTY;
+		}
+		final BlockState state = blockEntity.getCachedState2();
+		if (state == null) {
+			return null;
+		}
+		final boolean[] buttonStates = {false, false, false, false};
+		final int[] matched = {0};
+		buttons.forEachTrackPosition(trackPosition ->
+				BlockLiftButtons.hasButtonsClient(trackPosition, buttonStates, (floorIndex, lift) -> matched[0]++));
+		if (matched[0] <= 0) {
+			return EMPTY;
+		}
+		final int count = Math.min(2, matched[0]);
+		final double width = count == 1 ? 0.25 : 0.375;
+		final boolean hasButtons = buttonStates[0] || buttonStates[1];
+		final double yMin = hasButtons ? 0.03125 : 0.53125;
+		final double zMin = 0.4375 - 0.05 / 16.0 - 0.03;
+		final double zMax = 0.4375 - 0.05 / 16.0 + 0.03;
+		final Direction facing = IBlock.getStatePropertySafe(state, DirectionHelper.FACING);
+		final BlockPos pos = blockEntity.getPos();
+		return s1mtr$facingLocalBox(pos, facing,
+				-width * 0.5, width * 0.5,
+				yMin, 0.9375,
+				zMin, zMax);
+	}
+
+	/**
+	 * 局部盒（锚点 = (pos.x+0.5, pos.y, pos.z+0.5)，先 Ry(-facing.asRotation())）转世界 AABB。
+	 * facing 为水平朝向，旋转为 90° 整数倍，8 角变换后取世界包围盒并加 {@link #EPS} 裕量。
+	 */
+	private static double[] s1mtr$facingLocalBox(BlockPos pos, Direction facing,
+												 double xMin, double xMax,
+												 double yMin, double yMax,
+												 double zMin, double zMax) {
+		final double theta = Math.toRadians(-(facing == null ? 0.0F : facing.asRotation()));
+		final double cos = Math.cos(theta);
+		final double sin = Math.sin(theta);
+		final double ax = pos.getX() + 0.5;
+		final double ay = pos.getY();
+		final double az = pos.getZ() + 0.5;
+		final double[] box = initBox();
+		for (int c = 0; c < 8; c++) {
+			final double lx = (c & 1) == 0 ? xMin : xMax;
+			final double ly = (c & 2) == 0 ? yMin : yMax;
+			final double lz = (c & 4) == 0 ? zMin : zMax;
+			include(box, ax + lx * cos + lz * sin, ay + ly, az - lx * sin + lz * cos);
+		}
+		return finishBox(box, EPS);
 	}
 
 	/* ================= 工具 ================= */

@@ -12,6 +12,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.mtr.mod.block.BlockEyeCandy;
+import org.mtr.mod.block.BlockPSDAPGDoorBase;
 import org.mtr.mod.block.BlockRailwaySign;
 import org.mtr.mod.block.BlockStationNameBase;
 import org.mtr.mod.block.IBlock;
@@ -56,7 +57,7 @@ public abstract class DecorationCullMixin {
 		final String rendererName;
 		/** 可动部件渲染器类型（{@link DecorationMovableGeometry} 的 KIND_*；0=无）。 */
 		final int movableKind;
-		/** PSD 家族中除高转角外一律不管的渲染器（屏蔽门/安全门/电梯门/APG 玻璃）。 */
+		/** PSD 家族中除玻璃尾端高转角、电梯门外一律不管的渲染器（APG 玻璃）。 */
 		final boolean psdIgnored;
 
 		Traits(double[] half, boolean flatPanel, String rendererName, int movableKind, boolean psdIgnored) {
@@ -111,11 +112,18 @@ public abstract class DecorationCullMixin {
 				movableKind = DecorationMovableGeometry.KIND_KEY_DISPENSER;
 			} else if (name.contains("RenderPSDTop")) {
 				movableKind = DecorationMovableGeometry.KIND_PSD_TOP;
+			} else if (name.contains("RenderPSDAPGDoor")) {
+				// 仅电梯门（type 3/4）按真实门扇模型建盒；PSD/APG 门（0/1/2）在入口处直接放行
+				movableKind = DecorationMovableGeometry.KIND_LIFT_DOOR;
+			} else if (name.contains("RenderLiftPanel")) {
+				movableKind = DecorationMovableGeometry.KIND_LIFT_PANEL;
+			} else if (name.contains("RenderLiftButtons")) {
+				movableKind = DecorationMovableGeometry.KIND_LIFT_BUTTONS;
 			} else {
 				movableKind = DecorationMovableGeometry.KIND_NONE;
 			}
-			// PSD 家族：除 RenderPSDTop 的玻璃尾端高转角外一律不再参与本模组剔除/线框
-			final boolean psdIgnored = name.contains("RenderPSDAPGDoor") || name.contains("RenderAPGGlass");
+			// PSD 家族：APG 玻璃不参与本模组剔除/线框；RenderPSDAPGDoor 仅电梯门（type 3/4）处理
+			final boolean psdIgnored = name.contains("RenderAPGGlass");
 			traits = new Traits(half, flatPanel, name, movableKind, psdIgnored);
 			cache.putIfAbsent(type, traits);
 		}
@@ -169,15 +177,25 @@ public abstract class DecorationCullMixin {
 
 		final int frameSerial = DepthCullingService.get().s1mtr$frameSerial();
 		final Traits traits = s1mtr$traits(this);
-		// PSD 只保留高转角（玻璃尾端 3 格整箱）的剔除，屏蔽门/安全门/电梯门/APG 玻璃/普通顶盖一律不管
+		// PSD 家族：APG 玻璃、屏蔽门/安全门（type 0/1/2）一律不管，只处理电梯门（type 3/4）
 		if (traits.psdIgnored) {
 			return;
+		}
+		if (traits.movableKind == DecorationMovableGeometry.KIND_LIFT_DOOR) {
+			final int doorType = ((PSDAPGDoorRenderAccessor) (Object) this).s1mtr$getDoorType();
+			if (doorType != 3 && doorType != 4) {
+				return;
+			}
 		}
 		// 装饰方块中的可动部件（信号机臂板/钟针/钥匙机）与屏蔽门高转角按当前状态算世界判定盒（可多个）；
 		// 返回空数组表示该方块实体本帧不绘制任何内容，直接跳过。
 		final double[][] movableBoxes = DecorationMovableGeometry.s1mtr$getMovableBoxes(blockEntity, this, traits.movableKind);
 		if (traits.movableKind == DecorationMovableGeometry.KIND_PSD_TOP && movableBoxes == null) {
 			// 普通 RenderPSDTop（非玻璃尾端高转角）：不再管理
+			return;
+		}
+		if (traits.movableKind == DecorationMovableGeometry.KIND_LIFT_DOOR && movableBoxes == null) {
+			// 异常兜底：电梯门几何不可用时不拿默认估算盒误剔
 			return;
 		}
 		if (movableBoxes != null && movableBoxes.length == 0) {
@@ -319,6 +337,11 @@ public abstract class DecorationCullMixin {
 		}
 
 		if (culled) {
+			// RenderPSDAPGDoor.render 开头会调 entity.tick(tickDelta) 推进门开度动画；
+			// 取消渲染后必须补上，否则被剔除的电梯门动画会停住。
+			if (blockEntity instanceof BlockPSDAPGDoorBase.BlockEntityBase doorEntity) {
+				doorEntity.tick(tickDelta);
+			}
 			ci.cancel();
 			return;
 		}

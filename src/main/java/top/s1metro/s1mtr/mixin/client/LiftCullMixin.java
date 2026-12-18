@@ -110,12 +110,25 @@ public abstract class LiftCullMixin {
 			}
 			s1mtr$POS_CACHE.put(lift.getId(), pr);
 
-			// 轿车局部尺寸（格）：ModelLift1 宽/深按格、高参数 = height*2 → 实际模型高约 height 格；
-			// 四周各加 1 格、上下加 ~1 格裕量包住门板/外框/顶棚，宁大勿小避免误剔。
-			final double w = Math.max(0.5, lift.getWidth());
-			final double d = Math.max(0.5, lift.getDepth());
-			final double h = Math.max(1.0, lift.getHeight());
-			final double[] box = {-w * 0.5 - 1.0, -h - 0.5, -d * 0.5 - 1.0, w * 0.5 + 1.0, 2.0, d * 0.5 + 1.0};
+			// 与 ModelLift1 真实局部坐标同口径（见 ModelLift1.render / ModelTrainBase.baseTransform）：
+			// RenderLifts 传入 (round(height*2), round(width), round(depth))；模型在 stored 变换后
+			// 再 baseTransform translate(0,-1.5,0)，yaw 旋转 + Rx(π) 把局部负 y 翻到世界正上方。
+			// 局部 x/z 外轮廓 = (格数/2 - 0.125)（角/边件内缩 2px），门框固定 ±1.0，门扇滑开后
+			// 外缘 = 0.75 + 12*clamp(doorValue/0.75,0,1) px/16；z 单面 -D/2..D/2-0.125、双面 ±D/2；
+			// y 从地板 -1.5+1/16 到顶棚 -1.5 - H2/2 - 1/16。
+			final int widthBlocks = Math.max(1, (int) Math.round(lift.getWidth()));
+			final int depthBlocks = Math.max(1, (int) Math.round(lift.getDepth()));
+			final int heightHalfBlocks = Math.max(4, (int) Math.round(lift.getHeight() * 2));
+			final double doorSlide = Math.min(1.0, Math.max(0.0, lift.getDoorValue() / 0.75)) * 12.0 / 16.0;
+			final double halfX = Math.max(Math.max(widthBlocks * 0.5 - 0.125, 1.0), 0.75 + doorSlide);
+			final double halfZ = depthBlocks * 0.5;
+			final double zMax = lift.getIsDoubleSided() ? halfZ : halfZ - 0.125;
+			final double yMin = -1.5 - heightHalfBlocks * 0.5 - 0.0625;
+			final double yMax = -1.5 + 0.0625;
+			final double eps = 0.01;
+			final double w = widthBlocks;
+			final double d = depthBlocks;
+			final double[] box = {-halfX - eps, yMin - eps, -halfZ - eps, halfX + eps, yMax + eps, zMax + eps};
 			final float px = (float) pr.position.x;
 			final float py = (float) pr.position.y;
 			final float pz = (float) pr.position.z;
