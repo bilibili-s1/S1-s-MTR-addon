@@ -12,10 +12,12 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.mtr.mod.block.BlockEyeCandy;
+import org.mtr.mod.block.BlockPSDAPGDoorBase;
 import org.mtr.mod.block.BlockRailwaySign;
 import org.mtr.mod.block.BlockStationNameBase;
 import org.mtr.mod.block.IBlock;
 import top.s1metro.s1mtr.client.render.DecorationGeometryCache;
+import top.s1metro.s1mtr.client.render.DecorationMovableGeometry;
 import top.s1metro.s1mtr.service.DepthCullingService;
 import top.s1metro.s1mtr.service.S1mtrConfig;
 import top.s1metro.s1mtr.service.TextureWireframeService;
@@ -48,11 +50,14 @@ public abstract class DecorationCullMixin {
 		final double[] half;
 		final boolean flatPanel;
 		final String rendererName;
+		/** 可动部件渲染器类型（{@link DecorationMovableGeometry} 的 KIND_*；0=无）。 */
+		final int movableKind;
 
-		Traits(double[] half, boolean flatPanel, String rendererName) {
+		Traits(double[] half, boolean flatPanel, String rendererName, int movableKind) {
 			this.half = half;
 			this.flatPanel = flatPanel;
 			this.rendererName = rendererName;
+			this.movableKind = movableKind;
 		}
 	}
 
@@ -89,7 +94,20 @@ public abstract class DecorationCullMixin {
 			final boolean flatPanel = name.contains("RenderStationName") || name.contains("RenderPIDS")
 					|| name.contains("RenderRailwaySign") || name.contains("RenderRoute")
 					|| name.contains("RenderClock");
-			traits = new Traits(half, flatPanel, name);
+			// 含可动部件的渲染器：按动画实时几何算判定盒（静态方块本体交给原版剔除）
+			final int movableKind;
+			if (name.contains("RenderPSDAPGDoor")) {
+				movableKind = DecorationMovableGeometry.KIND_DOOR;
+			} else if (name.contains("RenderSignalSemaphore")) {
+				movableKind = DecorationMovableGeometry.KIND_SEMAPHORE;
+			} else if (name.contains("RenderClock")) {
+				movableKind = DecorationMovableGeometry.KIND_CLOCK;
+			} else if (name.contains("RenderDriverKeyDispenser")) {
+				movableKind = DecorationMovableGeometry.KIND_KEY_DISPENSER;
+			} else {
+				movableKind = DecorationMovableGeometry.KIND_NONE;
+			}
+			traits = new Traits(half, flatPanel, name, movableKind);
 			cache.putIfAbsent(type, traits);
 		}
 		return traits;
@@ -142,6 +160,12 @@ public abstract class DecorationCullMixin {
 
 		final int frameSerial = DepthCullingService.get().s1mtr$frameSerial();
 		final Traits traits = s1mtr$traits(this);
+		// 装饰方块中的可动部件（门扇/信号机臂板/钟针/钥匙机）按当前动画状态算世界判定盒；
+		// 返回空数组表示该方块实体本帧不绘制任何内容（如三格电梯门中间格），直接跳过。
+		final double[] movableBox = DecorationMovableGeometry.s1mtr$getMovableBox(blockEntity, this, traits.movableKind);
+		if (movableBox != null && movableBox.length == 0) {
+			return;
+		}
 		// 真实渲染包围盒：默认中心 = pos + 0.5（MTR 锚点），半尺寸按渲染器类型
 		final double[] half = traits.half;
 		double cx = pos.getX() + 0.5;
@@ -182,6 +206,10 @@ public abstract class DecorationCullMixin {
 			// 多格铁路标牌按整块面板 AABB 判定（关闭调试线框时也生效，避免只按 BE 所在 1 格误剔）
 			minX = signBox[0]; minY = signBox[1]; minZ = signBox[2];
 			maxX = signBox[3]; maxY = signBox[4]; maxZ = signBox[5];
+		} else if (movableBox != null) {
+			// 可动部件按动画实时位置判定（门扇滑开/臂板转动/指针旋转后仍贴合真实渲染位置）
+			minX = movableBox[0]; minY = movableBox[1]; minZ = movableBox[2];
+			maxX = movableBox[3]; maxY = movableBox[4]; maxZ = movableBox[5];
 		} else {
 			minX = cx - half[0]; minY = cy - half[1]; minZ = cz - half[2];
 			maxX = cx + half[0]; maxY = cy + half[1]; maxZ = cz + half[2];
@@ -197,7 +225,8 @@ public abstract class DecorationCullMixin {
 			label = "decor " + pos.getX() + "," + pos.getY() + "," + pos.getZ();
 			TextureWireframeService.s1mtr$registerTarget(targetKey, anchorX, anchorY, anchorZ, traits.rendererName);
 			TextureWireframeService.s1mtr$prune(frameSerial);
-			planes = TextureWireframeService.s1mtr$getPlanes(targetKey);
+			// 可动部件已有按当前动画实时计算的几何盒，不再用上一帧的贴图平面缓存（会滞后于门扇/臂板/指针）
+			planes = movableBox != null ? null : TextureWireframeService.s1mtr$getPlanes(targetKey);
 		} else {
 			// 非调试时无需构造标签字符串/查询贴图平面
 			label = null;
@@ -267,6 +296,11 @@ public abstract class DecorationCullMixin {
 		}
 
 		if (culled) {
+			// 被剔除时不执行原渲染器，但屏蔽门门的动画状态（doorValue）在 render 内 tick 推进；
+			// 这里补一次 tick，避免隐藏期间门扇动画停住、重新露出时跳变。
+			if (blockEntity instanceof BlockPSDAPGDoorBase.BlockEntityBase door) {
+				door.tick(tickDelta);
+			}
 			ci.cancel();
 			return;
 		}
