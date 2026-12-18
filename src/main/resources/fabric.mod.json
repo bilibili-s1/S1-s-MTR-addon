@@ -34,10 +34,10 @@
 		"minecraft": "~${minecraft_version}",
 		"java": ">=17",
 		"fabric-api": "*",
-		"mtr": ">=4.0.4"
+		"mtr": ">=4.0.4",
+		"smile_libbox": ">=1.0.30"
 	},
 	"recommends": {
-		"modmenu": "*",
-		"smile_libbox": ">=1.0.29"
+		"modmenu": "*"
 	}
 }
