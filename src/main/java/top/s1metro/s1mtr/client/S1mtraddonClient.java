@@ -72,7 +72,7 @@ public class S1mtraddonClient implements ClientModInitializer {
 		// /getcarpos：获取最近一辆列车的计算原点与朝向
 		GetCarPosCommand.register();
 
-		// /s1ray：调试射线可视化（仅 debugMode=true 时注册，平时不出现该命令）
+		// /s1ray：调试射线可视化（仅调试启动时注册，平时不出现该命令）
 		if (S1mtrConfig.debugMode()) {
 			S1RayCommand.register();
 		}

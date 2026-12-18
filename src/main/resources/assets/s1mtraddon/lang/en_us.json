@@ -112,7 +112,7 @@
 	"gui.s1mtr.config.preview_style.default": "Default",
 	"gui.s1mtr.config.preview_style.flat": "Flat Icons",
 	"gui.s1mtr.config.debug_mode": "Debug Mode",
-	"gui.s1mtr.config.debug_mode.tooltip": "Master switch: off disables all debug options; enables /s1ray.",
+	"gui.s1mtr.config.debug_requires_debug": "Only available when launched in debug mode (JDWP attached or -Dsmile_libbox.debug=true).",
 	"gui.s1mtr.config.debug_depth_raw": "Grayscale Depth",
 	"gui.s1mtr.config.debug_depth_raw.tooltip": "Show culling depth in grayscale; level 0 shades world blocks.",
 	"gui.s1mtr.config.debug_obstructed_wireframe": "Obstructed Wireframe",

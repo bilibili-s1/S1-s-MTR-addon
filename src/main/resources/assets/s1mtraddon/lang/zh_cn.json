@@ -113,7 +113,7 @@
 	"gui.s1mtr.config.preview_style.default": "默认",
 	"gui.s1mtr.config.preview_style.flat": "平面图标",
 	"gui.s1mtr.config.debug_mode": "调试模式",
-	"gui.s1mtr.config.debug_mode.tooltip": "总开关：关闭后所有调试项无效，并启用 /s1ray。",
+	"gui.s1mtr.config.debug_requires_debug": "仅调试启动时可用（挂 JDWP 或 -Dsmile_libbox.debug=true）。",
 	"gui.s1mtr.config.debug_depth_raw": "灰度深度图",
 	"gui.s1mtr.config.debug_depth_raw.tooltip": "以灰度显示剔除用深度；0档由着色器染色世界方块。",
 	"gui.s1mtr.config.debug_obstructed_wireframe": "遮挡线框",

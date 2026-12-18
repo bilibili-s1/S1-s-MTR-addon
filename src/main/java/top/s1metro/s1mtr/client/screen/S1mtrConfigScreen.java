@@ -44,7 +44,6 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 	private ButtonWidgetExtension trainCullingHighPerfButton;
 
 	// 调试页
-	private ButtonWidgetExtension debugModeButton;
 	private ButtonWidgetExtension debugDepthRawButton;
 	private ButtonWidgetExtension debugObstructedWireframeButton;
 	private ButtonWidgetExtension debugInvertRenderButton;
@@ -92,9 +91,15 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 				panelX + 24, panelY + 32, 130, 18,
 				tabLabel(Tab.GENERAL).getString(), button -> selectTab(Tab.GENERAL));
 		addChild(new ClickableWidget(tabGeneralButton));
+		// 调试页仅调试启动时可用：普通启动下标签按钮置灰不可点
+		final boolean debugAllowed = S1mtrConfig.debugMode();
 		tabDebugButton = new ButtonWidgetExtension(
 				panelX + 166, panelY + 32, 130, 18,
 				tabLabel(Tab.DEBUG).getString(), button -> selectTab(Tab.DEBUG));
+		tabDebugButton.setActiveMapped(debugAllowed);
+		if (!debugAllowed) {
+			tabDebugButton.setMessage2(new Text(TextHelper.literal("§8调试（仅调试启动）").data));
+		}
 		addChild(new ClickableWidget(tabDebugButton));
 
 		// ---------- 常规页控件 ----------
@@ -131,12 +136,6 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		generalLabels.add(new Label(panelX + 24, panelY + 190, 150, 18, "gui.s1mtr.config.train_culling_high_perf.tooltip"));
 
 		// ---------- 调试页控件 ----------
-		debugModeButton = new ButtonWidgetExtension(
-				panelX + 180, panelY + 70, 100, 18,
-				toggleLabel("gui.s1mtr.config.debug_mode", S1mtrConfig.debugMode()).getString(),
-				button -> toggleDebugMode());
-		addChild(new ClickableWidget(debugModeButton));
-
 		debugDepthRawButton = new ButtonWidgetExtension(
 				panelX + 180, panelY + 100, 100, 18,
 				toggleLabel("gui.s1mtr.config.debug_depth_raw", S1mtrConfig.debugDepthRaw()).getString(),
@@ -149,7 +148,6 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 				button -> toggleDebugObstructedWireframe());
 		addChild(new ClickableWidget(debugObstructedWireframeButton));
 
-		debugLabels.add(new Label(panelX + 24, panelY + 70, 150, 18, "gui.s1mtr.config.debug_mode.tooltip"));
 		debugLabels.add(new Label(panelX + 24, panelY + 100, 150, 18, "gui.s1mtr.config.debug_depth_raw.tooltip"));
 		debugLabels.add(new Label(panelX + 24, panelY + 130, 150, 18, "gui.s1mtr.config.debug_obstructed_wireframe.tooltip"));
 
@@ -197,12 +195,12 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		trainCullingPrecisionSlider.setVisibleMapped(general);
 		trainCullingHighPerfButton.setVisibleMapped(general);
 
-		debugModeButton.setVisibleMapped(!general);
-		debugDepthRawButton.setVisibleMapped(!general);
-		debugObstructedWireframeButton.setVisibleMapped(!general);
-		debugInvertRenderButton.setVisibleMapped(!general);
-		debugSilhouetteModeButton.setVisibleMapped(!general);
-		debugPrecisionSlider.setVisibleMapped(!general);
+		final boolean debugVisible = !general && S1mtrConfig.debugMode();
+		debugDepthRawButton.setVisibleMapped(debugVisible);
+		debugObstructedWireframeButton.setVisibleMapped(debugVisible);
+		debugInvertRenderButton.setVisibleMapped(debugVisible);
+		debugSilhouetteModeButton.setVisibleMapped(debugVisible);
+		debugPrecisionSlider.setVisibleMapped(debugVisible);
 	}
 
 	/** 标签按钮文字：选中的高亮。 */
@@ -229,12 +227,6 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		trainCullingHighPerfButton.setMessage2(toggleLabel("gui.s1mtr.config.train_culling_high_perf", S1mtrConfig.trainCullingHighPerf()));
 		// 开关切换后滑块含义变化（检查点档位 <-> 剔除分辨率），刷新显示
 		trainCullingPrecisionSlider.s1mtr$refreshMessage();
-	}
-
-	private void toggleDebugMode() {
-		S1mtrConfig.get().debugMode = !S1mtrConfig.get().debugMode;
-		S1mtrConfig.save();
-		debugModeButton.setMessage2(toggleLabel("gui.s1mtr.config.debug_mode", S1mtrConfig.debugMode()));
 	}
 
 	private void toggleDebugDepthRaw() {

@@ -36,7 +36,7 @@ public class S1RayCommand {
 						}
 
 						if (!S1mtrConfig.debugMode()) {
-							client.player.sendMessage(Text.literal("§c调试模式未开启，/s1ray freeze 可能不会显示任何线段。请在 config/s1mtr/config.json 中设置 debugMode=true 后重启游戏，或在 IDE Debug 模式下启动自动开启。"), false);
+							client.player.sendMessage(Text.literal("§c调试模式未开启，/s1ray freeze 可能不会显示任何线段。请以 Debug 启动游戏（或加 JVM 参数 -Dsmile_libbox.debug=true）后重试。"), false);
 						}
 
 						Camera camera = client.gameRenderer.getCamera();

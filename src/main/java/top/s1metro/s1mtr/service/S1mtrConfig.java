@@ -47,10 +47,10 @@ public final class S1mtrConfig {
 	 */
 	public boolean trainCullingHighPerf = false;
 
-	/** 调试模式：开启后 /s1ray 命令可用，用于可视化剔除检查点和射线。默认关闭。 */
-	public boolean debugMode = false;
-
-	/** 调试：以灰度直接渲染剔除时读取到的深度缓冲（需开启高性能剔除）。默认关闭。 */
+	/**
+	 * 调试选项：仅在调试启动时生效（判据见 {@link #debugMode()}），普通启动下配置页不暴露调试页、
+	 * 已写入的开关也不起作用。默认关闭。
+	 */
 	public boolean debugDepthRaw = false;
 
 	/** 调试：MTR 列车以关闭深度测试的线框车厢包围盒形式显示被遮挡的部分。默认关闭。 */
@@ -82,6 +82,12 @@ public final class S1mtrConfig {
 	private static final S1mtrConfig INSTANCE = new S1mtrConfig();
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
+	/**
+	 * 本次启动是否为调试模式。判据优先用 Smile's Lib Box 的 {@code DebugMode.active()}
+	 * （挂 JDWP 或 {@code -Dsmile_libbox.debug=true} 才为真），库缺失时回退到本地 JDWP 检测。
+	 */
+	private static final boolean DEBUG_ACTIVE = s1mtr$resolveDebugMode();
+
 	private S1mtrConfig() {
 	}
 
@@ -108,7 +114,6 @@ public final class S1mtrConfig {
 				INSTANCE.trainCullingPrecision = parsed.trainCullingPrecision >= 5
 						? 4 : clampInt(parsed.trainCullingPrecision, 1, 4, 1);
 				INSTANCE.trainCullingHighPerf = parsed.trainCullingHighPerf;
-				INSTANCE.debugMode = parsed.debugMode || s1mtr$detectIdeDebugger();
 				INSTANCE.debugDepthRaw = parsed.debugDepthRaw;
 				INSTANCE.debugObstructedWireframe = parsed.debugObstructedWireframe;
 				INSTANCE.debugInvertRender = parsed.debugInvertRender;
@@ -165,9 +170,12 @@ public final class S1mtrConfig {
 		return INSTANCE.trainCullingHighPerf;
 	}
 
-	/** 调试模式是否开启。 */
+	/**
+	 * 调试模式是否开启。只在调试启动（挂 JDWP 或 {@code -Dsmile_libbox.debug=true}）时开启，
+	 * 不受 config.json 控制；非调试启动下所有调试项（/s1ray、线框、灰度深度等）均禁用。
+	 */
 	public static boolean debugMode() {
-		return INSTANCE.debugMode;
+		return DEBUG_ACTIVE;
 	}
 
 	/** 调试：是否灰度渲染原始深度缓冲。 */
@@ -241,6 +249,21 @@ public final class S1mtrConfig {
 			return fallback;
 		}
 		return value;
+	}
+
+	/** 调试模式判据：优先用 Libbox 的 {@code DebugMode.active()}，库缺失时回退本地 JDWP 检测。 */
+	private static boolean s1mtr$resolveDebugMode() {
+		try {
+			// 反射调用：常量池不出现 smile_libbox 类型，dev 缺库时不会解析失败。
+			final Class<?> cls = Class.forName("smile_libbox.api.DebugMode");
+			final Object active = cls.getMethod("active").invoke(null);
+			if (active instanceof Boolean value) {
+				return value;
+			}
+		} catch (Throwable ignored) {
+			// 未安装 Libbox（或旧版库无 DebugMode）时回退
+		}
+		return s1mtr$detectIdeDebugger();
 	}
 
 	/** 检测 JVM 是否以调试模式启动（IDEA/Eclipse 等 IDE 通常会传入 -agentlib:jdwp= 或 -Xrunjdwp 参数）。 */

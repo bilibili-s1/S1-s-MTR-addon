@@ -71,14 +71,14 @@ public final class S1mtrLibboxConfig {
 				.last()
 				.requires(cullingRow);
 
-		// 调试选项单独一个标签页
+		// 调试选项单独一个标签页：仅调试启动（DebugMode.active()，与 Libbox 同一判据）时可改；
+		// 普通启动下页面只留一行提示，所有调试开关不暴露、不生效（config.json 里旧值也被忽略）。
+		if (!S1mtrConfig.debugMode()) {
+			spec.page(UiText.translate("gui.s1mtr.config.debug_mode"))
+					.text(UiText.translate("gui.s1mtr.config.debug_requires_debug"));
+			return spec;
+		}
 		final ConfigSpec.Page debugPage = spec.page(UiText.translate("gui.s1mtr.config.debug_mode"));
-
-		debugPage.toggle("debugMode",
-				UiText.translate("gui.s1mtr.config.debug_mode"),
-				UiText.translate("gui.s1mtr.config.debug_mode.tooltip"),
-				S1mtrConfig.debugMode(), false,
-				value -> S1mtrConfig.get().debugMode = value);
 
 		debugPage.toggle("debugDepthRaw",
 				UiText.translate("gui.s1mtr.config.debug_depth_raw"),
