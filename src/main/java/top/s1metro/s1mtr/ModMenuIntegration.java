@@ -26,7 +26,10 @@ public class ModMenuIntegration implements ModMenuApi {
 			}
 			S1mtraddon.LOGGER.warn("[S1MTR] Libbox 配置页未就绪，回退旧界面");
 		} catch (Throwable t) {
-			S1mtraddon.LOGGER.warn("[S1MTR] Libbox 配置页不可用，回退旧界面: {}", t.toString());
+			// 反射只会包一层 InvocationTargetException，真正的原因（如旧库缺行级禁用 API）
+			// 在 cause 里 —— 直接打出来，回退时一眼能看出是库版本问题还是别的问题。
+			final Throwable cause = t.getCause() != null ? t.getCause() : t;
+			S1mtraddon.LOGGER.warn("[S1MTR] Libbox 配置页不可用，回退旧界面: {}", cause.toString());
 		}
 		return new S1mtrConfigScreen(parent);
 	}

@@ -59,3 +59,8 @@ HANDOVER.md
 .zcode/
 logs/
 crop_*.png
+
+# 模组安装备份 / 待安装暂存(不入库)
+
+_mods_backup_smile/
+.pending/
