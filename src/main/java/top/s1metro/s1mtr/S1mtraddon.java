@@ -14,6 +14,7 @@ import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import top.s1metro.s1mtr.block.MultiDirectionNodeBlock;
 import top.s1metro.s1mtr.block.MultiDirectionNodeBlockEntity;
+import top.s1metro.s1mtr.block.MtrLogoBlock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import top.s1metro.s1mtr.item.ItemAnteCompositeBuilder;
@@ -73,6 +74,12 @@ public class S1mtraddon implements ModInitializer {
 	/** 万向节点物品（放置用）。 */
 	public static BlockItem MULTI_DIRECTION_NODE_ITEM;
 
+	/** MTR Logo 贴片方块：1×1 薄片，六向贴附，贴图为 MTR 原版 logo。 */
+	public static final MtrLogoBlock MTR_LOGO_BLOCK = new MtrLogoBlock();
+
+	/** MTR Logo 贴片物品（放置用）。 */
+	public static final BlockItem MTR_LOGO_ITEM = new BlockItem(MTR_LOGO_BLOCK, new Item.Settings());
+
 	/** S1MTR mod 图标物品 (仅用于创造物品组标签页 icon, 不在物品列表中显示)。 */
 	public static final Item S1MTR_ICON = new Item(new Item.Settings());
 
@@ -89,6 +96,7 @@ public class S1mtraddon implements ModInitializer {
 				if (ANTE_COMPOSITE_BUILDER != null) {
 					entries.add(ANTE_COMPOSITE_BUILDER);
 				}
+				entries.add(MTR_LOGO_ITEM);
 				// 装了方速时由方速提供万向节点（功能更完整），不重复添加本模组的
 				if (!top.s1metro.s1mtr.mixin.S1mtrMixinPlugin.isFangsuLoaded()) {
 					entries.add(MULTI_DIRECTION_NODE_ITEM);
@@ -112,6 +120,12 @@ public class S1mtraddon implements ModInitializer {
 		REGISTRY.registerPacket(PacketS1mtrTeleport.class, PacketS1mtrTeleport::new);
 		REGISTRY.registerPacket(PacketS1mtrTeleportToStation.class, PacketS1mtrTeleportToStation::new);
 		REGISTRY.setupPackets(new org.mtr.mapping.holder.Identifier(MOD_ID, "packet"));
+
+		// MTR Logo 贴片方块（无条件注册，不与方速互斥）
+		net.minecraft.registry.Registry.register(Registries.BLOCK, id("mtr_logo"),
+				MTR_LOGO_BLOCK);
+		net.minecraft.registry.Registry.register(Registries.ITEM, id("mtr_logo"),
+				MTR_LOGO_ITEM);
 
 		// 注册物品到原版物品注册表
 		net.minecraft.registry.Registry.register(Registries.ITEM, id("station_teleporter"),

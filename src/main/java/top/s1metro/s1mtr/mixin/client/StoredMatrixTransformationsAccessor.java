@@ -15,4 +15,7 @@ public interface StoredMatrixTransformationsAccessor {
 
 	@Accessor("initialTranslateZ")
 	double s1mtr$getInitialTranslateZ();
+
+	@Accessor("useDefaultOffset")
+	boolean s1mtr$useDefaultOffset();
 }

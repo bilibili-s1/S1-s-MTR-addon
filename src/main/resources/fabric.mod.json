@@ -5,7 +5,8 @@
 	"name": "S1 MTR Addon",
 	"description": "An extension mod for Minecraft Transit Railway (MTR)",
 	"authors": [
-		"s1metro"
+		"s1metro",
+		"Smile_WoodCN"
 	],
 	"contact": {
 		"homepage": "https://fabricmc.net/",
@@ -33,7 +34,8 @@
 		"minecraft": "~${minecraft_version}",
 		"java": ">=17",
 		"fabric-api": "*",
-		"mtr": ">=4.0.4"
+		"mtr": ">=4.0.4",
+		"smile_libbox": ">=1.0.30"
 	},
 	"recommends": {
 		"modmenu": "*"

@@ -6,6 +6,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import top.s1metro.s1mtr.service.S1mtrConfig;
 import top.s1metro.s1mtr.service.TrainCullingService;
 
 /**
@@ -41,7 +42,9 @@ public abstract class ConnectionCullMixin {
 			return;
 		}
 		org.mtr.core.tool.Vector pos = positionAndRotation.position;
-		if (TrainCullingService.get().s1mtr$shouldCullConnection(pos.x(), pos.z())) {
+		// 深度模式（0 档 + 灰度深度图）：MTR 连接器也随物件全时剔除
+		if (S1mtrConfig.debugWorldHideMode()
+				|| TrainCullingService.get().s1mtr$shouldCullConnection(pos.x(), pos.z())) {
 			ci.cancel();
 		}
 	}
