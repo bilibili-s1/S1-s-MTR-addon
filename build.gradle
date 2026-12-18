@@ -38,7 +38,7 @@ if (cfg == null) {
 }
 
 // Smile's Lib Box 按 MC 版本分别构建；JiJ 必须选与当前目标一致的 jar。
-def libboxVersion = '1.0.30'
+def libboxVersion = '1.0.31'
 def libboxJar = file("../Smile's Lib Box/versions/${cfg.minecraft}/build/libs/smile_libbox-${libboxVersion}+${cfg.minecraft}.jar")
 if (!libboxJar.isFile()) {
 	throw new GradleException("Smile's Lib Box jar not found: ${libboxJar}")
