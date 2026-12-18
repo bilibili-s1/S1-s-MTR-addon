@@ -104,6 +104,8 @@ public abstract class DecorationCullMixin {
 				movableKind = DecorationMovableGeometry.KIND_CLOCK;
 			} else if (name.contains("RenderDriverKeyDispenser")) {
 				movableKind = DecorationMovableGeometry.KIND_KEY_DISPENSER;
+			} else if (name.contains("RenderPSDTop")) {
+				movableKind = DecorationMovableGeometry.KIND_PSD_TOP_END;
 			} else {
 				movableKind = DecorationMovableGeometry.KIND_NONE;
 			}
@@ -166,6 +168,10 @@ public abstract class DecorationCullMixin {
 		if (movableBox != null && movableBox.length == 0) {
 			return;
 		}
+		// 玻璃尾部（RenderPSDTop 尾端端盖）：主体是普通方块模型（原版方块剔除覆盖），
+		// BE 只画顶盖格内的弧形端盖，不参与本模组剔除，只按真实顶盖格登记调试线框。
+		final boolean psdTopEnd = movableBox != null
+				&& traits.movableKind == DecorationMovableGeometry.KIND_PSD_TOP_END;
 		// 真实渲染包围盒：默认中心 = pos + 0.5（MTR 锚点），半尺寸按渲染器类型
 		final double[] half = traits.half;
 		double cx = pos.getX() + 0.5;
@@ -236,7 +242,9 @@ public abstract class DecorationCullMixin {
 		// 深度模式（0 档 + 灰度深度图）：装饰/屏蔽门/动态文字全时剔除（只留世界空间线框），跳过可见性判定；
 		// 非深度模式照常按剔除逻辑判定（剔除总开关关闭时仅登记线框、不剔除）。
 		final boolean culled;
-		if (hideMode) {
+		if (psdTopEnd) {
+			culled = false;
+		} else if (hideMode) {
 			culled = true;
 		} else if (S1mtrConfig.trainCullingEnabled()) {
 			// 可见性判定：物件锚点盒 8 角 + 中心共 9 点，任一点可见即保留（射线/DDA 模式）；

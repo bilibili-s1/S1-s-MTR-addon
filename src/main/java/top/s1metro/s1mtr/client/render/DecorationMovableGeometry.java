@@ -11,6 +11,7 @@ import org.mtr.mod.block.BlockAPGGlass;
 import org.mtr.mod.block.BlockAPGGlassEnd;
 import org.mtr.mod.block.BlockClock;
 import org.mtr.mod.block.BlockPSDAPGDoorBase;
+import org.mtr.mod.block.BlockPSDTop;
 import org.mtr.mod.block.BlockSignalBase;
 import org.mtr.mod.block.BlockSignalSemaphoreBase;
 import org.mtr.mod.block.IBlock;
@@ -34,12 +35,14 @@ import top.s1metro.s1mtr.mixin.client.PSDAPGDoorRenderAccessor;
  */
 public final class DecorationMovableGeometry {
 
-	/** 渲染器类型：非可动部件 / 门 / 臂板信号机 / 时钟 / 钥匙机。 */
+	/** 渲染器类型：非可动部件 / 门 / 臂板信号机 / 时钟 / 钥匙机 / 玻璃尾部顶盖端盖。 */
 	public static final int KIND_NONE = 0;
 	public static final int KIND_DOOR = 1;
 	public static final int KIND_SEMAPHORE = 2;
 	public static final int KIND_CLOCK = 3;
 	public static final int KIND_KEY_DISPENSER = 4;
+	/** RenderPSDTop 的玻璃尾端（下方为 BlockPSDGlassEnd、air_left/air_right、非 persistent）：只算端盖这一格。 */
+	public static final int KIND_PSD_TOP_END = 5;
 
 	/** 渲染器本身不绘制任何内容（如三格电梯门中间格），调用方应直接跳过。 */
 	public static final double[] EMPTY = new double[0];
@@ -70,6 +73,8 @@ public final class DecorationMovableGeometry {
 					return s1mtr$clockBox(blockEntity);
 				case KIND_KEY_DISPENSER:
 					return s1mtr$keyDispenserBox(blockEntity);
+				case KIND_PSD_TOP_END:
+					return s1mtr$psdTopEndBox(blockEntity);
 				default:
 					return null;
 			}
@@ -325,6 +330,41 @@ public final class DecorationMovableGeometry {
 		final double cz = pos.getZ() + 0.5;
 		final double half = 0.44;
 		return new double[]{cx - half, cy - half, cz - half, cx + half, cy + half, cz + half};
+	}
+
+	/* ================= 玻璃尾部顶盖端盖（RenderPSDTop 尾端） ================= */
+
+	/**
+	 * 只处理玻璃尾部：下方为 {@code BlockPSDGlassEnd} 且该侧悬空时，{@code BlockPSDTop} 状态带
+	 * {@code air_left/air_right} 且非 persistent，MTR 的 {@code RenderPSDTop.renderAdditionalUnmodified}
+	 * 只在顶盖这一格内画弧形端盖（{@code psd_top.png}，本地 y∈[0,1]）和色带延伸段，
+	 * 水平最多探出方块约 {@code E=1/(√2·16)≈0.044} 格，不向下延伸。
+	 * <p>
+	 * 非尾端的顶盖/门顶/普通玻璃顶（无 air_left/air_right 或 persistent）返回 {@code null}，
+	 * 保持原有估算盒不变，避免影响其它类型。
+	 */
+	private static double[] s1mtr$psdTopEndBox(BlockEntityExtension blockEntity) {
+		if (!(blockEntity instanceof BlockPSDTop.BlockEntity)) {
+			return null;
+		}
+		final BlockState state = blockEntity.getCachedState2();
+		if (state == null) {
+			return null;
+		}
+		final boolean airLeft = IBlock.getStatePropertySafe(state, BlockPSDTop.AIR_LEFT);
+		final boolean airRight = IBlock.getStatePropertySafe(state, BlockPSDTop.AIR_RIGHT);
+		final boolean persistent = IBlock.getStatePropertySafe(state, BlockPSDTop.PERSISTENT) != BlockPSDTop.EnumPersistent.NONE;
+		if (persistent || (!airLeft && !airRight)) {
+			return null;
+		}
+		final BlockPos pos = blockEntity.getPos();
+		// 端盖与色带延伸在朝向系内水平范围约 [-0.5-E, 0.5]、垂直 [0,1]；
+		// 对称外扩后与朝向无关，直接取顶盖方块这一格（y..y+1）水平加裕量。
+		final double margin = 1.0 / (Math.sqrt(2.0) * 16.0) + EPS;
+		return new double[]{
+				pos.getX() - margin, pos.getY(), pos.getZ() - margin,
+				pos.getX() + 1.0 + margin, pos.getY() + 1.0, pos.getZ() + 1.0 + margin
+		};
 	}
 
 	/* ================= 工具 ================= */
