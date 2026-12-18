@@ -38,7 +38,6 @@
 		"client.ConnectionCullMixin",
 		"client.RailCullMixin",
 		"client.DecorationCullMixin",
-		"client.PSDAPGDoorRenderAccessor",
 		"client.GraphicsHolderMixin",
 		"client.GraphicsHolderAccessor",
 		"client.ModelPropertiesPartAccessor",
