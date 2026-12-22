@@ -61,10 +61,18 @@ public abstract class RailCullMixin {
 		if (!S1mtrConfig.debugGeometryEnabled()) {
 			return;
 		}
-		final double pad = 0.1;
+		// 轨道模型有实体高度（道砟/桥面/侧线高架），框必须覆盖判定用的 AABB 高度，
+		// 否则框看起来是一张薄片，与实际剔除范围不一致。横向同样按判定余量外扩。
+		final double pad = TrainCullingService.RAIL_BOX_SIDE;
+		final double minX = Math.min(Math.min(d1, d3), Math.min(d5, d7)) - pad;
+		final double maxX = Math.max(Math.max(d1, d3), Math.max(d5, d7)) + pad;
+		final double minZ = Math.min(Math.min(d2, d4), Math.min(d6, d8)) - pad;
+		final double maxZ = Math.max(Math.max(d2, d4), Math.max(d6, d8)) + pad;
+		final double minY = Math.min(d9, d10) - TrainCullingService.RAIL_BOX_DOWN;
+		final double maxY = Math.max(d9, d10) + TrainCullingService.RAIL_BOX_UP;
 		double[][] corners = new double[][] {
-				{d1, d9 - pad, d2}, {d3, d9 - pad, d4}, {d1, d9 + pad, d2}, {d3, d9 + pad, d4},
-				{d5, d10 - pad, d6}, {d7, d10 - pad, d8}, {d5, d10 + pad, d6}, {d7, d10 + pad, d8}
+				{minX, minY, minZ}, {maxX, minY, minZ}, {minX, maxY, minZ}, {maxX, maxY, minZ},
+				{minX, minY, maxZ}, {maxX, minY, maxZ}, {minX, maxY, maxZ}, {maxX, maxY, maxZ}
 		};
 		// 只有 3/4 档轨道才在 HUD 标文字；0/1/2 档传空标签，省掉逐段字符串拼接
 		final String label = S1mtrConfig.debugPrecision() >= 3

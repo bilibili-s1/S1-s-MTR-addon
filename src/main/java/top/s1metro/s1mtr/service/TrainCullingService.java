@@ -73,6 +73,16 @@ import java.util.Set;
 public final class TrainCullingService {
 
 	private static final double CULL_DIST_SQ = 25000000.0;
+	/**
+	 * 判定盒冗余（格）：附属模组的"不完整方块"（模型只占方块一部分、或伸出方块外）判定盒
+	 * 贴合真实几何后，方块边界误差 + 低分深度像素误差会让盒边缘被判成"被挡"，
+	 * 整件装饰直接消失。统一按距离外扩一点冗余，用于视锥与"中心点可见"的廉价快判；
+	 * 最终是否剔除一律用未外扩的真实盒到屏幕上逐像素核对。
+	 * 基础值 0.15 格，随距离线性增加（远处低分深度空间分辨率更粗），上限 0.6 格。
+	 */
+	private static final double BOX_PADDING_BASE = 0.15;
+	private static final double BOX_PADDING_PER_BLOCK = 0.002;
+	private static final double BOX_PADDING_MAX = 0.6;
 	/** 单条射线最大采样步数；步长会按射线长度自动放大，避免远距离射线吃掉整帧。 */
 	private static final int MAX_RAY_STEPS = 96;
 	/** DDA 遍历单条射线最多访问的方块数；超过视为可见（fail-open），防极端距离吃满帧预算。 */
@@ -104,6 +114,13 @@ public final class TrainCullingService {
 	 * 抬升后检查点位于可见的轨道模型上方，射线从真实可见位置出发。
 	 */
 	private static final double RAIL_POINT_LIFT = 0.5;
+	/**
+	 * 轨道段判定盒的模型高度余量：轨道不是一张平面，道砟、桥面、侧线高架/接触网结构都有实体高度。
+	 * 判定与调试框统一使用这组余量，保证"框 = 判定范围"，不向上/向下扩就会把高模型误判为薄片。
+	 */
+	public static final double RAIL_BOX_UP = 1.5;
+	public static final double RAIL_BOX_DOWN = 2.0;
+	public static final double RAIL_BOX_SIDE = 0.75;
 
 	/**
 	 * 静态遮挡剔除滞回：连续遮挡达到此时长才隐藏（毫秒）。
@@ -129,6 +146,17 @@ public final class TrainCullingService {
 
 	/** 本帧剔除判定缓存（key = carKey，value = [是否剔除(1/0), 帧号]）；MTR 双渲染路径共享，避免重复累计帧数。 */
 	private final Map<Long, int[]> cullDecisions = new HashMap<>();
+
+	/**
+	 * 上一帧「车身路径」（{@code VehicleResource.queue}）的真实模型→世界矩阵。
+	 * <p>
+	 * MTR 渲染顺序是转向架 → 车身 → 门/显示屏，转向架判定必须发生在车身之前；但转向架矩阵的
+	 * 旋转来自轨道切线，弯道上与车身朝向相差半个曲线圆心角，直接拿它做深度判定会把明明可见的
+	 * 车厢判成被地形挡住（表现为某些角度下列车整节消失）。因此转向架判定复用上一帧车身矩阵。
+	 */
+	private final Map<Long, Matrix4f> lastBodyModelMatrices = new HashMap<>();
+	/** 对应的帧号，用于清理已消失车厢。 */
+	private final Map<Long, Integer> lastBodyModelMatrixFrames = new HashMap<>();
 	/** 调试日志：每节车厢最近一次记录的 [时间戳, cull]（周期心跳或状态变化时输出）。 */
 	private final Map<Long, long[]> cullDecisionLog = new HashMap<>();
 
@@ -200,6 +228,50 @@ public final class TrainCullingService {
 	/** 本帧车厢包围盒快照列表（只读）。 */
 	public List<CarBox> s1mtr$getLiveCarBoxes() {
 		return liveCarBoxes;
+	}
+
+	/** 查找本帧已登记的车厢调试盒（同一车厢只保留一个，避免转向架/车身各登记一份重复线框）。 */
+	private CarBox findLiveCarBox(long carKey) {
+		final long vehicleId = carKey / 65536L;
+		final int carNumber = (int) (carKey % 65536L);
+		for (int i = 0; i < liveCarBoxes.size(); i++) {
+			final CarBox box = liveCarBoxes.get(i);
+			if (box.vehicleId == vehicleId && box.carNumber == carNumber) {
+				return box;
+			}
+		}
+		return null;
+	}
+
+	private CarBox findOrCreateLiveCarBox(long carKey, double cx, double cy, double cz,
+										  double carLength, double carWidth, Vector headPos, Vector tailPos) {
+		CarBox box = findLiveCarBox(carKey);
+		if (box == null) {
+			box = new CarBox(cx, cy, cz, carLength, carWidth, headPos, tailPos,
+					carKey / 65536L, (int) (carKey % 65536L));
+			liveCarBoxes.add(box);
+		}
+		return box;
+	}
+
+	/** 用车身主体的真实模型矩阵修正已登记的调试盒（原地替换，不新增重复线框）。 */
+	private void refreshLiveCarBoxModel(long carKey, List<double[]> modelBoxes, Matrix4f modelToWorld) {
+		if (!S1mtrConfig.debugSilhouetteMode()) {
+			return;
+		}
+		final CarBox box = findLiveCarBox(carKey);
+		if (box != null) {
+			box.modelBoxes = modelBoxes;
+			box.modelToWorld = modelToWorld;
+		}
+	}
+
+	/**
+	 * 上一帧该车厢车身路径的真实模型→世界矩阵；新车第一帧（或车身路径未渲染）时返回 null，
+	 * 调用方应回退到转向架自身矩阵。
+	 */
+	public Matrix4f s1mtr$getLastBodyModelMatrix(long carKey) {
+		return lastBodyModelMatrices.get(carKey);
 	}
 
 	/* ===== 调试：真实渲染包围盒快照（轨道段 / 装饰物 / 动态文字） ===== */
@@ -305,6 +377,11 @@ public final class TrainCullingService {
 		railSegmentOcclusion.values().removeIf(state -> frameId - state[2] > 2);
 		liftOcclusion.values().removeIf(state -> frameId - state[2] > 2);
 		carAnchors.values().removeIf(anchor -> frameId - anchor[3] > 60);
+		lastBodyModelMatrices.keySet().removeIf(carKey -> {
+			final Integer last = lastBodyModelMatrixFrames.get(carKey);
+			return last == null || frameId - last > 5;
+		});
+		lastBodyModelMatrixFrames.keySet().removeIf(carKey -> !lastBodyModelMatrices.containsKey(carKey));
 		framePartIndex = 0;
 		frameComponentsTotal = 0;
 		frameComponentsRendered = 0;
@@ -352,7 +429,16 @@ public final class TrainCullingService {
 	 * @return true 表示本帧应剔除该车厢
 	 */
 	public boolean s1mtr$shouldCull(long carKey, boolean visible) {
-		int[] state = occlusionFrames.computeIfAbsent(carKey, k -> new int[2]);
+		int[] state = occlusionFrames.get(carKey);
+		if (state == null) {
+			// 新车厢/新进入视野：直接采用本帧判定，不做"先可见再等 N 帧"的延迟，
+			// 否则加载瞬间会先完整渲染（绿色）一段时间才进入剔除。
+			state = new int[2];
+			state[1] = frameId;
+			state[0] = visible ? 0 : OCCLUSION_DELAY_TICKS;
+			occlusionFrames.put(carKey, state);
+			return !visible;
+		}
 		// 同一帧内可能先由估算盒评估、再由真实模型几何覆盖判定；滞回计数每帧只累计一次
 		if (state[1] == frameId) {
 			return state[0] >= OCCLUSION_DELAY_TICKS;
@@ -432,6 +518,33 @@ public final class TrainCullingService {
 		}
 		Vec3d camPos = camera.getPos();
 
+		// 未外扩的真实几何盒：判定"没把握"时用它到屏幕上逐像素核对。
+		final double rawMinX = minX;
+		final double rawMinY = minY;
+		final double rawMinZ = minZ;
+		final double rawMaxX = maxX;
+		final double rawMaxY = maxY;
+		final double rawMaxZ = maxZ;
+
+		// 判定盒冗余：附属模组的"不完整方块"（模型只占方块一部分、或伸出方块外）判定盒贴合真实
+		// 几何后，方块边界 + 低分深度像素误差会让盒边缘被判成"被挡"，整件装饰直接消失。
+		// 冗余只用于视锥与"中心点可见"的廉价快判；最终是否剔除一律用未外扩的真实盒核对屏幕。
+		final double boxCx = (minX + maxX) * 0.5;
+		final double boxCy = (minY + maxY) * 0.5;
+		final double boxCz = (minZ + maxZ) * 0.5;
+		final double camDx = camPos.x - boxCx;
+		final double camDy = camPos.y - boxCy;
+		final double camDz = camPos.z - boxCz;
+		final double distSq = camDx * camDx + camDy * camDy + camDz * camDz;
+		final double pad = Math.min(BOX_PADDING_MAX,
+				BOX_PADDING_BASE + Math.sqrt(distSq) * BOX_PADDING_PER_BLOCK);
+		minX -= pad;
+		minY -= pad;
+		minZ -= pad;
+		maxX += pad;
+		maxY += pad;
+		maxZ += pad;
+
 		Frustum frustum = s1mtr$currentFrustum();
 		boolean frustumChecked = frustum != null;
 		if (frustumChecked && !frustum.isVisible(new Box(minX, minY, minZ, maxX, maxY, maxZ))) {
@@ -441,22 +554,34 @@ public final class TrainCullingService {
 		double cx = (minX + maxX) / 2.0;
 		double cy = (minY + maxY) / 2.0;
 		double cz = (minZ + maxZ) / 2.0;
-		// 逐点内联判定，避免每帧每装饰分配 9 个坐标数组
+
+		final DepthCullingService depth = DepthCullingService.get();
+		final boolean depthUsable = s1mtr$depthDecisionUsable(depth, camPos);
+		if (depthUsable) {
+			// 深度可用时一律用未外扩真实几何盒做逐像素体积核对（与列车同一条判定，也与调试 occ
+			// 完全同源）。不再保留"中心点单像素可见即放行"的快路径——那个快路径与体积核对不同源，
+			// 会出现"occ=1.00（屏幕上看不见）却是绿框/红框不剔除"（用户多次截图反馈）。
+			// 代价由 s1mtr$testWorldBoxVisible 内部的 MAX_VERIFY_PIXELS 上限兜住。
+			final Boolean rawVisible = depth.s1mtr$testWorldBoxVisible(client, camPos,
+					rawMinX, rawMinY, rawMinZ, rawMaxX, rawMaxY, rawMaxZ);
+			if (rawVisible != null) {
+				return rawVisible;
+			}
+		}
+
+		// 深度不可用（射线回退）：用外扩后的盒做点采样，宁可多渲染也不误剔
 		final boolean checkFrustum = !frustumChecked;
 		if (s1mtr$pointVisible(client, camera, camPos, cx, cy, cz, 0.0, checkFrustum)) {
 			return true;
 		}
-		if (s1mtr$pointVisible(client, camera, camPos, minX, minY, minZ, 0.0, checkFrustum)
+		return s1mtr$pointVisible(client, camera, camPos, minX, minY, minZ, 0.0, checkFrustum)
 				|| s1mtr$pointVisible(client, camera, camPos, maxX, minY, minZ, 0.0, checkFrustum)
 				|| s1mtr$pointVisible(client, camera, camPos, minX, minY, maxZ, 0.0, checkFrustum)
 				|| s1mtr$pointVisible(client, camera, camPos, maxX, minY, maxZ, 0.0, checkFrustum)
 				|| s1mtr$pointVisible(client, camera, camPos, minX, maxY, minZ, 0.0, checkFrustum)
 				|| s1mtr$pointVisible(client, camera, camPos, maxX, maxY, minZ, 0.0, checkFrustum)
 				|| s1mtr$pointVisible(client, camera, camPos, minX, maxY, maxZ, 0.0, checkFrustum)
-				|| s1mtr$pointVisible(client, camera, camPos, maxX, maxY, maxZ, 0.0, checkFrustum)) {
-			return true;
-		}
-		return false;
+				|| s1mtr$pointVisible(client, camera, camPos, maxX, maxY, maxZ, 0.0, checkFrustum);
 	}
 
 	/**
@@ -481,7 +606,14 @@ public final class TrainCullingService {
 	 */
 	private boolean s1mtr$occlusionHysteresis(Map<Long, long[]> map, long key, boolean visible) {
 		final long now = Util.getMeasuringTimeMs();
-		final long[] state = map.computeIfAbsent(key, k -> new long[]{0, 0, frameId});
+		long[] state = map.get(key);
+		if (state == null) {
+			// 新加载/新进入视野的物件：直接采用本帧判定，不等 HIDE_MS。
+			// 否则首次被挡也要先渲染 HIDE_MS（250ms），表现为"加载时先绿一下再进入剔除"。
+			state = new long[]{visible ? 0 : 1, 0, frameId};
+			map.put(key, state);
+			return !visible;
+		}
 		state[2] = frameId;
 		final boolean culled = state[0] != 0;
 		long pending = state[1];
@@ -555,17 +687,28 @@ public final class TrainCullingService {
 		// 近处（在渲染距离内）屏外残留的 MTR 三角面主要就是这些轨道段。
 		// 这里用轨道段真实几何的 AABB 做视锥判定，视锥外直接置为剔除态、不走遮挡滞回，
 		// 避免转身/低头后仍残留 OCCLUSION_HIDE_MS 的三角面。
+		// 真实模型几何优先：轨道由 RailResource（StoredModelResourceBase 子类）渲染时，
+		// StoredModelResourceBaseRenderMixin 会把该段真实渲染 AABB 学到本段 blockPos 上，
+		// 直接用它替代程序化估算 AABB（含道砟/桥梁/高架高度），真正做到"读模型取大小"。
+		final double[] modelBox = top.s1metro.s1mtr.client.render.DecorationGeometryCache
+				.s1mtr$getLearnedWorldBox(key);
 		final MinecraftClient frustumClient = MinecraftClient.getInstance();
 		if (frustumClient != null && frustumClient.world != null && frustumClient.player != null) {
 			final Camera camera = ((top.s1metro.s1mtr.mixin.client.GameRendererAccessor) frustumClient.gameRenderer).s1mtr$getCamera();
 			if (camera != null) {
 				final double pad = 0.2;
-				final double minX = Math.min(Math.min(rearAx, rearBx), Math.min(frontAx, frontBx));
-				final double maxX = Math.max(Math.max(rearAx, rearBx), Math.max(frontAx, frontBx));
-				final double minZ = Math.min(Math.min(rearAz, rearBz), Math.min(frontAz, frontBz));
-				final double maxZ = Math.max(Math.max(rearAz, rearBz), Math.max(frontAz, frontBz));
-				final double minY = Math.min(rearY, frontY) - pad;
-				final double maxY = Math.max(rearY, frontY) + pad;
+				final double minX, maxX, minZ, maxZ, minY, maxY;
+				if (modelBox != null) {
+					minX = modelBox[0]; minY = modelBox[1]; minZ = modelBox[2];
+					maxX = modelBox[3]; maxY = modelBox[4]; maxZ = modelBox[5];
+				} else {
+					minX = Math.min(Math.min(rearAx, rearBx), Math.min(frontAx, frontBx));
+					maxX = Math.max(Math.max(rearAx, rearBx), Math.max(frontAx, frontBx));
+					minZ = Math.min(Math.min(rearAz, rearBz), Math.min(frontAz, frontBz));
+					maxZ = Math.max(Math.max(rearAz, rearBz), Math.max(frontAz, frontBz));
+					minY = Math.min(rearY, frontY) - pad;
+					maxY = Math.max(rearY, frontY) + pad;
+				}
 				if (!s1mtr$boxInFrustum(camera, minX, minY, minZ, maxX, maxY, maxZ)) {
 					final long[] state = railSegmentOcclusion.computeIfAbsent(key, k -> new long[]{1, 0, frameId});
 					state[0] = 1;
@@ -581,21 +724,27 @@ public final class TrainCullingService {
 		boolean visible;
 		final DepthCullingService depth = DepthCullingService.get();
 		Boolean depthVisible = null;
-		if (S1mtrConfig.trainCullingHighPerf()) {
-			depthVisible = depth.s1mtr$railSegmentVisible(
-					rearAx, rearAz, rearBx, rearBz, frontAx, frontAz, frontBx, frontBz, rearY, frontY);
-		}
-		if (depthVisible != null) {
-			visible = depthVisible;
+		if (modelBox != null) {
+			// 有真实模型 AABB：直接按它做遮挡判定（与装饰同一套：外扩视锥 + 逐像素体积核对）
+			visible = s1mtr$isWorldBoxVisible(modelBox[0], modelBox[1], modelBox[2],
+					modelBox[3], modelBox[4], modelBox[5]);
 		} else {
-			final double[][] points = s1mtr$railSegmentCheckPoints(
-					rearAx, rearAz, rearBx, rearBz, frontAx, frontAz, frontBx, frontBz, rearY, frontY);
-			// 轨道段视锥已在上方单独判定，这里只做遮挡判定。
-			visible = false;
-			for (double[] p : points) {
-				if (s1mtr$isWorldPointVisible(p[0], p[1], p[2], false)) {
-					visible = true;
-					break;
+			if (S1mtrConfig.trainCullingHighPerf()) {
+				depthVisible = depth.s1mtr$railSegmentVisible(
+						rearAx, rearAz, rearBx, rearBz, frontAx, frontAz, frontBx, frontBz, rearY, frontY);
+			}
+			if (depthVisible != null) {
+				visible = depthVisible;
+			} else {
+				final double[][] points = s1mtr$railSegmentCheckPoints(
+						rearAx, rearAz, rearBx, rearBz, frontAx, frontAz, frontBx, frontBz, rearY, frontY);
+				// 轨道段视锥已在上方单独判定，这里只做遮挡判定。
+				visible = false;
+				for (double[] p : points) {
+					if (s1mtr$isWorldPointVisible(p[0], p[1], p[2], false)) {
+						visible = true;
+						break;
+					}
 				}
 			}
 		}
@@ -718,7 +867,18 @@ public final class TrainCullingService {
 	 * @return true 表示本帧应剔除该部件
 	 */
 	public boolean s1mtr$shouldCullSubPart(long key, boolean visible) {
-		int[] state = subPartOcclusion.computeIfAbsent(key, k -> new int[2]);
+		int[] state = subPartOcclusion.get(key);
+		if (state == null) {
+			// 新部件：直接采用本帧判定（同车厢口径），避免加载后先渲染几帧才剔除
+			state = new int[2];
+			state[1] = frameId;
+			state[0] = visible ? 0 : OCCLUSION_DELAY_TICKS;
+			subPartOcclusion.put(key, state);
+			if (!visible) {
+				frameSubPartsCulled++;
+			}
+			return !visible;
+		}
 		state[1] = frameId;
 		if (visible) {
 			state[0] = 0;
@@ -1139,28 +1299,68 @@ public final class TrainCullingService {
 			Vector headPos, Vector tailPos,
 			List<double[]> modelBoxes, Matrix4f modelToWorld
 	) {
+		return s1mtr$evaluateCar(client, camera, camPos, carKey, cx, cy, cz,
+				precision, carLength, carWidth, headPos, tailPos, modelBoxes, modelToWorld, DEBUG_MODEL_NORMAL);
+	}
+
+	/**
+	 * 调试轮廓的模型矩阵来源：
+	 * <ul>
+	 *     <li>{@link #DEBUG_MODEL_NORMAL}：普通调用，首次登记时附带模型盒；</li>
+	 *     <li>{@link #DEBUG_MODEL_BODY}：车身主体路径，矩阵与车身渲染完全一致，可修正/覆盖同一帧已登记的调试盒；</li>
+	 *     <li>{@link #DEBUG_MODEL_BOGIE}：转向架路径，矩阵是 T(offset)*M_bogie（旋转来自转向架切线，
+	 *     弯道上与车身不一致），只用于剔除判定，绝不能拿来画判定框轮廓。</li>
+	 * </ul>
+	 */
+	public static final int DEBUG_MODEL_NORMAL = 0;
+	public static final int DEBUG_MODEL_BODY = 1;
+	public static final int DEBUG_MODEL_BOGIE = 2;
+
+	/**
+	 * 带真实模型信息的车厢剔除判定：{@code modelBoxes} 为车厢模型局部坐标下的
+	 * 各部件 AABB，{@code modelToWorld} 为模型局部→世界矩阵；两者任为空时
+	 * 深度判定回退按车长/车宽估算的车厢 OBB。
+	 * {@code debugModelKind} 决定调试轮廓如何取用这个矩阵，见 {@link #DEBUG_MODEL_NORMAL} 等常量。
+	 */
+	public boolean s1mtr$evaluateCar(
+			MinecraftClient client, Camera camera, Vec3d camPos,
+			long carKey, double cx, double cy, double cz,
+			int precision, double carLength, double carWidth,
+			Vector headPos, Vector tailPos,
+			List<double[]> modelBoxes, Matrix4f modelToWorld, int debugModelKind
+	) {
 		// 剔除总开关是唯一硬闸门：关闭后任何路径（含 0 档深度隐藏的调试视觉）都不得剔除
 		if (!S1mtrConfig.trainCullingEnabled()) {
 			return false;
 		}
 		final boolean hasModel = modelBoxes != null && !modelBoxes.isEmpty() && modelToWorld != null;
+		// 转向架矩阵在弯道上与车身矩阵旋转不同，不能用于画判定框轮廓
+		final boolean attachDebugModel = hasModel && debugModelKind != DEBUG_MODEL_BOGIE;
+		// 车身路径的矩阵是唯一与渲染完全一致的矩阵：记录下来供下一帧转向架判定复用
+		if (hasModel && debugModelKind == DEBUG_MODEL_BODY) {
+			lastBodyModelMatrices.put(carKey, new Matrix4f(modelToWorld));
+			lastBodyModelMatrixFrames.put(carKey, frameId);
+		}
 		int[] cached = cullDecisions.get(carKey);
 		// 缓存带来源位：真实模型几何判定（source=1）一旦给出就压过同帧的估算盒结果；
 		// 估算盒先到时允许被模型判定覆盖重算，避免贴车屏外场景被估算盒钉死为可见。
 		if (cached != null && cached[1] == frameId && (!hasModel || cached[2] == 1)) {
+			// 转向架总是先于车身渲染：它登记的车厢调试盒用的是近似矩阵，这里用车身的真实矩阵就地修正，
+			// 否则轮廓会相对车体整体旋转/偏移（弯道上尤其明显）。
+			if (attachDebugModel && debugModelKind == DEBUG_MODEL_BODY) {
+				refreshLiveCarBoxModel(carKey, modelBoxes, modelToWorld);
+			}
 			return cached[0] == 1;
 		}
 		// 调试：登记本帧车厢包围盒（无深度线框显示被遮挡车厢用）
 		final CarBox debugCarBox;
 		if (S1mtrConfig.debugGeometryEnabled()) {
-			debugCarBox = new CarBox(cx, cy, cz, carLength, carWidth, headPos, tailPos,
-					carKey / 65536L, (int) (carKey % 65536L));
+			debugCarBox = findOrCreateLiveCarBox(carKey, cx, cy, cz, carLength, carWidth, headPos, tailPos);
 			// 轮廓模式需要真实判定几何；仅在开关开启时保留引用，平时零开销
-			if (S1mtrConfig.debugSilhouetteMode() && hasModel) {
+			if (S1mtrConfig.debugSilhouetteMode() && attachDebugModel) {
 				debugCarBox.modelBoxes = modelBoxes;
 				debugCarBox.modelToWorld = modelToWorld;
 			}
-			liveCarBoxes.add(debugCarBox);
 		} else {
 			debugCarBox = null;
 		}
@@ -1790,6 +1990,18 @@ public final class TrainCullingService {
 				return true;
 			}
 		}
+		// 兜底确认：1 档只有车厢中心一个检查点，俯视/擦边角度下这条射线很容易先穿过
+		// 站台顶棚、天桥、地形边缘等方块，而车厢侧面/端部明明还露在屏幕上。检查点全部被挡时
+		// 再用包围盒角点复核（向中心收 10%，避免角点恰好贴着方块面被误挡），
+		// 任一未被挡即视为可见——宁可漏剔，绝不误剔。
+		for (double[] c : boxCorners) {
+			final double px = cx + (c[0] - cx) * 0.9;
+			final double py = cy + (c[1] - cy) * 0.9;
+			final double pz = cz + (c[2] - cz) * 0.9;
+			if (s1mtr$pointVisible(client, camera, camPos, px, py, pz, carRadius, false)) {
+				return true;
+			}
+		}
 		return false;
 	}
 
@@ -2242,9 +2454,28 @@ public final class TrainCullingService {
 			return false;
 		}
 
+		// 有本帧深度缓冲时优先用深度判定：它与灰度深度图、实际渲染出的地形是同一份数据，
+		// 而 DDA 射线只认方块碰撞形状——月台边、屏蔽门标记、无渲染的纯碰撞方块都会被当成遮挡，
+		// 表现为"深度图上明明没东西，判定却剔除"（本轮用户对照灰度图发现的意外剔除）。
+		final DepthCullingService depth = DepthCullingService.get();
+		if (s1mtr$depthDecisionUsable(depth, camPos)) {
+			return !depth.s1mtr$pointOccludedWorld(x, y, z);
+		}
+
 		RayOcclusion occ = s1mtr$traceRay(client.world,
 				x, y, z, camPos.x, camPos.y, camPos.z);
 		return !occ.blocked;
+	}
+
+	/**
+	 * 当前帧能否用深度缓冲判定遮挡：需要深度就绪、且投影视点就是本地相机
+	 * （show 模式看的是目标玩家视点，深度缓冲仍是本地视角，不能用）。
+	 */
+	private static boolean s1mtr$depthDecisionUsable(DepthCullingService depth, Vec3d camPos) {
+		// 注意：不再要求 getWireEye() 与 camPos 完全重合（1e-4）。体积判定 s1mtr$testWorldBoxVisible
+		// 内部用的是本帧深度相机 camX/Y/Z，与传入的 camPos 无关；旧检查在相机微动/视点切换的那一帧
+		// 会让判定整体退回射线，而调试 occ 仍走深度 → 出现"occ=1.00 却不剔除"的不一致（用户截图）。
+		return depth != null && depth.s1mtr$hasDepth() && depth.s1mtr$getTargetEye() == null;
 	}
 
 	/**

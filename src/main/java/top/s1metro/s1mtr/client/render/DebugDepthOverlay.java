@@ -58,6 +58,32 @@ public final class DebugDepthOverlay {
 	private static final Vector4f SIL_P = new Vector4f();
 	private static final double[][] SIL_SCREEN = new double[8][2];
 
+	/** 标签行高（原版字体 9px + 1px 间隔）。 */
+	private static final int LABEL_ROW_H = 10;
+	/** 屏内标签避让偏移（按列优先尝试，先上下再左右小步错开）。 */
+	private static final int[][] LABEL_OFFSETS = {
+			{0, 0}, {0, -LABEL_ROW_H}, {0, LABEL_ROW_H}, {0, -2 * LABEL_ROW_H}, {0, 2 * LABEL_ROW_H},
+			{0, -3 * LABEL_ROW_H}, {0, 3 * LABEL_ROW_H}, {0, -4 * LABEL_ROW_H}, {0, 4 * LABEL_ROW_H}
+	};
+	/** 近距离完整标签距离阈值（格）：超过该距离的屏内标签压缩为 more+XXX，靠近后才展开完整信息。 */
+	private static final double NEAR_LABEL_DIST = 16.0;
+	private static final double NEAR_LABEL_DIST_SQ = NEAR_LABEL_DIST * NEAR_LABEL_DIST;
+	/** 屏内远景压缩网格：3x3，每格最多一个 more+XXX 汇总标签。 */
+	private static final int FAR_GRID = 3;
+	/** 屏外方向汇总桶数：4 个角 + 4 条边中点，对应物体的大致方向。 */
+	private static final int DIR_SECTORS = 8;
+
+	/** 帧内收集的屏内近距标签，统一在几何绘制结束后排布（避让 + 去重）。 */
+	private static final java.util.ArrayList<LabelEntry> LABELS = new java.util.ArrayList<>();
+	/** 帧内复用：标签占位矩形（位置绘制时清空）。 */
+	private static final java.util.ArrayList<PlacedLabel> PLACED_LABELS = new java.util.ArrayList<>();
+	/** 帧内累计：屏外各方向桶数量（4 角 + 4 边中点）。 */
+	private static final int[] OFF_SCREEN_COUNTS = new int[DIR_SECTORS];
+	/** 帧内累计：屏内远景各区域数量与投影坐标之和（用于 more+XXX 的落点）。 */
+	private static final int[] FAR_COUNTS = new int[FAR_GRID * FAR_GRID];
+	private static final double[] FAR_SUM_X = new double[FAR_GRID * FAR_GRID];
+	private static final double[] FAR_SUM_Y = new double[FAR_GRID * FAR_GRID];
+
 	private DebugDepthOverlay() {
 	}
 
@@ -93,6 +119,11 @@ public final class DebugDepthOverlay {
 		//    GPU 着色器不可用才回退旧的 CPU 纹理。
 		if (showGray) {
 			if (!DepthGrayHudService.s1mtr$draw(w, h)) {
+				// GPU 路径失败且深度纹理其实可用（着色器/驱动问题）时启用 CPU 灰度兜底，
+				// 让回读路径下一帧开始生成灰度纹理；深度本身没就绪时不必切 CPU。
+				if (depth.s1mtr$getDepthTextureId() > 0) {
+					depth.s1mtr$enableCpuGrayFallback();
+				}
 				final Identifier texture = depth.s1mtr$getDebugDepthTextureId();
 				if (texture != null) {
 					// drawTexture(id,x,y,u,v,width,height,texWidth,texHeight) 的 UV 分母是 texWidth/texHeight。
@@ -106,6 +137,11 @@ public final class DebugDepthOverlay {
 		if (!geometry) {
 			return;
 		}
+		LABELS.clear();
+		java.util.Arrays.fill(OFF_SCREEN_COUNTS, 0);
+		java.util.Arrays.fill(FAR_COUNTS, 0);
+		java.util.Arrays.fill(FAR_SUM_X, 0.0);
+		java.util.Arrays.fill(FAR_SUM_Y, 0.0);
 		final int precision = S1mtrConfig.debugPrecision();
 		final boolean invert = S1mtrConfig.debugInvertRender();
 		final boolean silhouette = S1mtrConfig.debugSilhouetteMode();
@@ -132,6 +168,9 @@ public final class DebugDepthOverlay {
 			drawTrackedBox(drawContext, lines, depth, client, w, h, precision, box.corners,
 					box.label, box.culled, box.rail, false, invert);
 		}
+		// 所有标签在几何之后统一排布：屏外按 8 个方向汇总、屏内远景 more+XXX 压缩、近距完整标签避让/去重
+		flushLabels(drawContext, client, w, h);
+		lines.invalidate();
 	}
 
 	/**
@@ -164,7 +203,7 @@ public final class DebugDepthOverlay {
 		final float occlusion = targetEye != null
 				? boxOcclusionFromEye(client, targetEye, corners)
 				: depth.s1mtr$hasDepth() && screen != null
-				? depth.s1mtr$boxOcclusion(screen) : boxOcclusionLocal(corners);
+				? depth.s1mtr$boxOcclusionWorld(corners) : boxOcclusionLocal(corners);
 		final int pointColor = culled ? COLOR_CULLED
 				: (occlusion > 0.02f ? COLOR_OCCLUDED : COLOR_CLEAR);
 		final boolean off = offScreen(projected, w, h);
@@ -243,12 +282,13 @@ public final class DebugDepthOverlay {
 		final float occlusion = targetEye != null
 				? boxOcclusionFromEye(client, targetEye, est)
 				: depth.s1mtr$hasDepth() && screen != null
-				? depth.s1mtr$boxOcclusion(screen) : boxOcclusionLocal(est);
+				? depth.s1mtr$boxOcclusionWorld(est) : boxOcclusionLocal(est);
 		drawLabel(ctx, lines, client, depth, w, h, label, occlusion, box.culled, point, projected);
 
 		if (matrix == null) {
 			return;
 		}
+		s1mtr$diagnoseSilhouette(label, box, matrix, point);
 		// 复用投影缓冲（HUD 单线程串行），避免每车厢每帧分配 8 角投影数组
 		final Vector4f p = SIL_P;
 		final double[][] sc = SIL_SCREEN;
@@ -312,29 +352,221 @@ public final class DebugDepthOverlay {
 		}
 	}
 
-	/** 画调试标注；屏外时夹到边缘并加 [OUT] 前缀（不是方向箭头）。 */
+	/**
+	 * 登记调试标注（不立即绘制）：统一在 {@link #flushLabels} 中排布。
+	 * <ul>
+	 *   <li>屏幕外：不逐条显示，按物体大致方向累计到 4 角 + 4 边中点共 8 个方位桶，
+	 *       最终以 {@code there has N items here} 汇总；</li>
+	 *   <li>屏幕内但距离超过 {@link #NEAR_LABEL_DIST}：压缩进 3x3 屏幕区域，以 {@code more+N} 汇总，
+	 *       靠近到阈值内才展开完整标签。</li>
+	 * </ul>
+	 */
 	private static void drawLabel(DrawContext ctx, LineBatch lines, MinecraftClient client, DepthCullingService depth,
 								  int w, int h, String label0, float occlusion, boolean culled,
 								  double[] point, double[] projected) {
+		final boolean merge = S1mtrConfig.debugAutoMergeLabels();
+		final boolean off = offScreen(projected, w, h);
+		if (merge && off) {
+			// 屏幕外：压缩成方向汇总，不再逐条堆叠 [OUT] 标签
+			OFF_SCREEN_COUNTS[directionSector(depth, w, h, point, projected)]++;
+			return;
+		}
+		if (merge) {
+			final double ex = point[0] - depth.s1mtr$wireEyeX();
+			final double ey = point[1] - depth.s1mtr$wireEyeY();
+			final double ez = point[2] - depth.s1mtr$wireEyeZ();
+			if (ex * ex + ey * ey + ez * ez > NEAR_LABEL_DIST_SQ) {
+				// 远景：压缩进 3x3 屏幕区域，之后以 more+XXX 汇总
+				final int col = MathHelper.clamp((int) (projected[0] * FAR_GRID / Math.max(1, w)), 0, FAR_GRID - 1);
+				final int row = MathHelper.clamp((int) (projected[1] * FAR_GRID / Math.max(1, h)), 0, FAR_GRID - 1);
+				final int idx = row * FAR_GRID + col;
+				FAR_COUNTS[idx]++;
+				FAR_SUM_X[idx] += projected[0];
+				FAR_SUM_Y[idx] += projected[1];
+				return;
+			}
+		}
 		String label = label0 + " occ=" + String.format("%.2f", occlusion);
-		if (culled) {
+		if (culled || off) {
+			// 屏外物件必然已被剔除，逐条显示时也标黄
 			label = "§e" + label;
 		}
 		int lx, ly;
-		if (offScreen(projected, w, h)) {
-			final int[] edge = edgePosition(depth, w, h, point, projected);
-			lx = edge[0]; ly = edge[1];
-			label = "[OUT]" + label;
-		} else {
+		if (projected != null) {
 			lx = (int) projected[0];
 			ly = (int) projected[1];
+		} else {
+			// 物体在相机后方：无投影点，按方向取屏幕边缘作为落点（后续 placeInside 会夹到屏内）
+			final int[] edge = edgeAnchor(directionSector(depth, w, h, point, null), w, h);
+			lx = edge[0];
+			ly = edge[1];
 		}
-		final int lw = client.textRenderer.getWidth(label);
-		lx = MathHelper.clamp(lx, 2, Math.max(2, w - lw - 4));
-		ly = MathHelper.clamp(ly, 2, Math.max(2, h - 12));
-		ctx.drawText(client.textRenderer, label, lx, ly, 0xFFFFFFFF, true);
-		// drawText 内部会 tryDraw() 刷新 Immediate，旧 BufferBuilder 已结束：下次写入重新取缓冲
-		lines.invalidate();
+		final LabelEntry e = new LabelEntry();
+		e.lx = lx;
+		e.ly = ly;
+		e.text = label;
+		e.lw = client.textRenderer.getWidth(label);
+		LABELS.add(e);
+	}
+
+	/** 8 方向扇区对应的屏幕边缘锚点（x, y）。 */
+	private static int[] edgeAnchor(int sector, int w, int h) {
+		return switch (sector) {
+			case 0 -> new int[]{w, h / 2};
+			case 1 -> new int[]{w, h};
+			case 2 -> new int[]{w / 2, h};
+			case 3 -> new int[]{0, h};
+			case 4 -> new int[]{0, h / 2};
+			case 5 -> new int[]{0, 0};
+			case 6 -> new int[]{w / 2, 0};
+			default -> new int[]{w, 0};
+		};
+	}
+
+	/**
+	 * 屏外物体的大致方向分桶（8 个扇区，每 45° 一个，分别对应 4 角与 4 边中点）：
+	 * 0=右、1=右下、2=下、3=左下、4=左、5=左上、6=上、7=右上。
+	 * 方向按屏幕宽高比归一，避免宽屏下左右扇区被压窄。
+	 */
+	private static int directionSector(DepthCullingService depth, int w, int h, double[] point, double[] projected) {
+		final double dx, dy;
+		if (projected != null) {
+			dx = (projected[0] - w * 0.5) / Math.max(1.0, w * 0.5);
+			dy = (projected[1] - h * 0.5) / Math.max(1.0, h * 0.5);
+		} else {
+			final double[] dir = depth.s1mtr$screenDirection(
+					point[0] - depth.s1mtr$wireEyeX(),
+					point[1] - depth.s1mtr$wireEyeY(),
+					point[2] - depth.s1mtr$wireEyeZ());
+			dx = dir[0];
+			dy = dir[1];
+		}
+		if (dx == 0.0 && dy == 0.0) {
+			return 0;
+		}
+		final int sector = (int) Math.floor((Math.atan2(dy, dx) + Math.PI / 8.0) / (Math.PI / 4.0));
+		return ((sector % DIR_SECTORS) + DIR_SECTORS) % DIR_SECTORS;
+	}
+
+	/** 单条待绘标签（屏内近距完整标签 / 汇总标签）。 */
+	private static final class LabelEntry {
+		String text;
+		int lw;
+		/** 投影锚点坐标（左上原点）。 */
+		int lx;
+		int ly;
+	}
+
+	/** 已排定位置的标签（用于重叠检测）。 */
+	private static final class PlacedLabel {
+		final LabelEntry e;
+		final int x;
+		final int y;
+
+		PlacedLabel(LabelEntry e, int x, int y) {
+			this.e = e;
+			this.x = x;
+			this.y = y;
+		}
+
+		boolean hits(int px, int py, int pw, int ph) {
+			return px < x + e.lw && px + pw > x && py < y + LABEL_ROW_H && py + ph > y;
+		}
+	}
+
+	/**
+	 * 统一排布并绘制本帧标签：
+	 * <ul>
+	 *   <li>屏外方向汇总：4 个角 + 4 条边中点各显示一条 {@code there has N items here}；</li>
+	 *   <li>屏内近距标签：保持投影锚点，冲突时上下错开行；同一文本在重叠范围内去重；</li>
+	 *   <li>屏内远景汇总：3x3 区域各显示 {@code more+N}（落点为该区域物体的投影平均位置）；</li>
+	 *   <li>底边预留快捷栏 22px，标签不进入该区域。</li>
+	 * </ul>
+	 */
+	private static void flushLabels(DrawContext ctx, MinecraftClient client, int w, int h) {
+		final int margin = 4;
+		// 快捷栏高度 22：底部安全线，任何标签都不越过
+		final int safeBottom = Math.max(LABEL_ROW_H + margin, h - 22);
+		PLACED_LABELS.clear();
+
+		// 1) 屏外方向汇总（4 角 + 4 边中点）：固定贴边先占位，屏内标签再避让
+		for (int sector = 0; sector < DIR_SECTORS; sector++) {
+			final int count = OFF_SCREEN_COUNTS[sector];
+			if (count <= 0) {
+				continue;
+			}
+			// 屏外物件必然已被剔除，边缘汇总文字用黄色
+			final String text = "§ethere has " + count + " items here";
+			final int lw = client.textRenderer.getWidth(text);
+			final int x, y;
+			switch (sector) {
+				case 0 -> { x = w - margin - lw; y = h / 2 - LABEL_ROW_H / 2; }   // 右边中点
+				case 1 -> { x = w - margin - lw; y = safeBottom - LABEL_ROW_H; }  // 右下角
+				case 2 -> { x = (w - lw) / 2; y = safeBottom - LABEL_ROW_H; }     // 下边中点
+				case 3 -> { x = margin; y = safeBottom - LABEL_ROW_H; }           // 左下角
+				case 4 -> { x = margin; y = h / 2 - LABEL_ROW_H / 2; }            // 左边中点
+				case 5 -> { x = margin; y = margin; }                             // 左上角
+				case 6 -> { x = (w - lw) / 2; y = margin; }                       // 上边中点
+				default -> { x = w - margin - lw; y = margin; }                   // 右上角
+			}
+			final LabelEntry e = new LabelEntry();
+			e.text = text;
+			e.lw = lw;
+			PLACED_LABELS.add(new PlacedLabel(e, x, y));
+		}
+
+		// 2) 屏内近距完整标签
+		for (LabelEntry e : LABELS) {
+			placeInside(e, w, safeBottom);
+		}
+
+		// 3) 屏内远景 more+XXX 汇总（落点为该区域物体的投影平均位置）
+		for (int idx = 0; idx < FAR_COUNTS.length; idx++) {
+			final int count = FAR_COUNTS[idx];
+			if (count <= 0) {
+				continue;
+			}
+			final LabelEntry e = new LabelEntry();
+			e.text = "more+" + count;
+			e.lw = client.textRenderer.getWidth(e.text);
+			e.lx = (int) Math.round(FAR_SUM_X[idx] / count);
+			e.ly = (int) Math.round(FAR_SUM_Y[idx] / count);
+			placeInside(e, w, safeBottom);
+		}
+
+		for (PlacedLabel p : PLACED_LABELS) {
+			ctx.drawText(client.textRenderer, p.e.text, p.x, p.y, 0xFFFFFFFF, true);
+		}
+	}
+
+	/** 屏内标签：尽量贴原投影点，冲突时按 LABEL_OFFSETS 上下错开；同文本重叠则去重。 */
+	private static void placeInside(LabelEntry e, int w, int safeBottom) {
+		final int maxX = Math.max(2, w - e.lw - 2);
+		final int maxY = Math.max(2, safeBottom - LABEL_ROW_H);
+		final int baseX = MathHelper.clamp(e.lx, 2, maxX);
+		final int baseY = MathHelper.clamp(e.ly, 2, maxY);
+		for (int[] off : LABEL_OFFSETS) {
+			final int x = baseX + off[0];
+			final int y = baseY + off[1];
+			if (x < 2 || y < 2 || x > maxX || y > maxY) {
+				continue;
+			}
+			boolean hit = false;
+			for (PlacedLabel p : PLACED_LABELS) {
+				if (p.hits(x, y, e.lw, LABEL_ROW_H)) {
+					if (p.e.text.equals(e.text)) {
+						return; // 同一文本已在附近画出，去重
+					}
+					hit = true;
+					break;
+				}
+			}
+			if (!hit) {
+				PLACED_LABELS.add(new PlacedLabel(e, x, y));
+				return;
+			}
+		}
+		PLACED_LABELS.add(new PlacedLabel(e, baseX, baseY));
 	}
 
 	/** 屏内投影点或朝屏外物件的边缘位置（左上原点）。 */
@@ -344,9 +576,10 @@ public final class DebugDepthOverlay {
 		int x, y;
 		if (projected == null) {
 			// 相机后方：用世界方向在屏幕平面上的投影定位边缘
-			final Vec3d eye = depth.s1mtr$getWireEye();
 			final double[] dir = depth.s1mtr$screenDirection(
-					point[0] - eye.x, point[1] - eye.y, point[2] - eye.z);
+					point[0] - depth.s1mtr$wireEyeX(),
+					point[1] - depth.s1mtr$wireEyeY(),
+					point[2] - depth.s1mtr$wireEyeZ());
 			x = (int) (w * 0.5 + dir[0] * (Math.min(w, h) * 0.5 - margin));
 			y = (int) (h * 0.5 + dir[1] * (Math.min(w, h) * 0.5 - margin));
 		} else {
@@ -357,6 +590,37 @@ public final class DebugDepthOverlay {
 				MathHelper.clamp(x, margin, Math.max(margin, w - margin)),
 				MathHelper.clamp(y, margin, Math.max(margin, h - margin))
 		};
+	}
+
+	/** 诊断：模型盒经矩阵变换后的世界范围 vs 估算盒中心（每个标签只打一次）。 */
+	private static final java.util.Set<String> SIL_DIAG_DONE = new java.util.HashSet<>();
+	private static void s1mtr$diagnoseSilhouette(String label, TrainCullingService.CarBox box,
+													Matrix4f matrix, double[] anchorEstimate) {
+		if (SIL_DIAG_DONE.contains(label)) {
+			return;
+		}
+		SIL_DIAG_DONE.add(label);
+		double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+		double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+		final Vector4f p = new Vector4f();
+		for (double[] b : box.modelBoxes) {
+			if (b == null || b.length < 6) {
+				continue;
+			}
+			for (int i = 0; i < 8; i++) {
+				p.set((float) ((i & 1) == 0 ? b[0] : b[3]),
+						(float) ((i & 2) == 0 ? b[1] : b[4]),
+						(float) ((i & 4) == 0 ? b[2] : b[5]), 1.0f);
+				matrix.transform(p);
+				minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+				minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+				minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+			}
+		}
+		top.s1metro.s1mtr.S1mtraddon.LOGGER.info(
+				"[s1sil] {} anchorEst=({},{},{}) modelWorld=[{},{},{} .. {},{},{}] m={}",
+				label, anchorEstimate[0], anchorEstimate[1], anchorEstimate[2],
+				minX, minY, minZ, maxX, maxY, maxZ, matrix.toString());
 	}
 
 	/** 8 角平均作为轨道段/装饰物的指示点世界坐标。 */

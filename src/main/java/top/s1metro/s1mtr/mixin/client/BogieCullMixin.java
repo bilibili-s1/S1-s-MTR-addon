@@ -98,15 +98,19 @@ public abstract class BogieCullMixin {
 		final int precision = S1mtrConfig.trainCullingPrecision();
 		final java.util.List<double[]> modelBoxes = TrainCullingService.s1mtr$getCarModelBoxes(
 				(VehicleResource) (Object) this, carNumber, match.carCount);
-		// 把 bogie 矩阵平移到车厢中心：T(offset) * M_bogie = T(车厢中心) * R，与车身渲染矩阵同口径
+		// 优先用上一帧车身路径的真实模型矩阵：转向架矩阵的旋转来自轨道切线，弯道上与车身朝向
+		// 不一致，拿它做深度判定会把明明露在屏幕上的车厢判成被地形挡住（某些角度整节消失）。
+		// 车身路径每帧都会刷新该矩阵，隔一帧的位移/转角对剔除判定可忽略。
+		final Matrix4f cachedModelToWorld = TrainCullingService.get().s1mtr$getLastBodyModelMatrix(carKey);
 		final Matrix4f bogieMatrix = TrainCullingService.s1mtr$getCarWorldMatrix(storedMatrixTransformations);
-		final Matrix4f modelToWorld = bogieMatrix == null ? null
+		final Matrix4f modelToWorld = cachedModelToWorld != null ? cachedModelToWorld
+				: bogieMatrix == null ? null
 				: new Matrix4f().translation((float) match.offsetX, (float) match.offsetY, (float) match.offsetZ).mul(bogieMatrix);
 
 		if (TrainCullingService.get().s1mtr$evaluateCar(client, camera, camPos, carKey,
 				cx, cy, cz, precision,
 				geometry.length, geometry.width, geometry.head, geometry.tail,
-				modelBoxes, modelToWorld)) {
+				modelBoxes, modelToWorld, TrainCullingService.DEBUG_MODEL_BOGIE)) {
 			ci.cancel();
 		}
 	}

@@ -82,5 +82,42 @@ public class S1mtraddonClient implements ClientModInitializer {
 
 		// 调试：灰度渲染原始深度缓冲（HUD 叠加层，仅 debugDepthRaw 开启时绘制）
 		DebugDepthOverlay.register();
+
+		// 拦截 EntityCulling 对 MTR 物件的剔除：MTR 自定义渲染的几何常超出方块/实体包围盒，
+		// 这些剔除模组没有对 MTR 特调，方块一出屏幕/被遮挡就跳过整个方块实体，导致物件凭空消失。
+		// MTR 物件统一由本模组的深度剔除判定可见性，这里把 org.mtr.* 加入其动态白名单。
+		s1mtr$ensureEntityCullingWhitelist();
+		net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(
+				client -> s1mtr$ensureEntityCullingWhitelist());
+	}
+
+	/** EntityCulling 是否已处理（已注册白名单或确认未安装）。 */
+	private static boolean s1mtr$entityCullingHandled;
+
+	private static void s1mtr$ensureEntityCullingWhitelist() {
+		if (s1mtr$entityCullingHandled) {
+			return;
+		}
+		try {
+			final Class<?> base = Class.forName("dev.tr7zw.entityculling.EntityCullingModBase");
+			final Object instance = base.getField("instance").get(null);
+			if (instance == null) {
+				return;
+			}
+			final java.lang.reflect.Method addBlockEntity = base.getMethod(
+					"addDynamicBlockEntityWhitelist", java.util.function.Function.class);
+			addBlockEntity.invoke(instance, (java.util.function.Function<Object, Boolean>) blockEntity ->
+					blockEntity != null && blockEntity.getClass().getName().startsWith("org.mtr."));
+			final java.lang.reflect.Method addEntity = base.getMethod(
+					"addDynamicEntityWhitelist", java.util.function.Function.class);
+			addEntity.invoke(instance, (java.util.function.Function<Object, Boolean>) entity ->
+					entity != null && entity.getClass().getName().startsWith("org.mtr."));
+			s1mtr$entityCullingHandled = true;
+		} catch (ClassNotFoundException e) {
+			// 未安装 EntityCulling
+			s1mtr$entityCullingHandled = true;
+		} catch (Throwable ignored) {
+			// 版本不匹配等：下次 tick 再试
+		}
 	}
 }

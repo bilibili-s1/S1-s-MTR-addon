@@ -92,7 +92,7 @@ public abstract class OptimizedVehicleCullMixin {
 				geometry == null ? 0.0 : geometry.width,
 				geometry == null ? null : geometry.head,
 				geometry == null ? null : geometry.tail,
-				modelBoxes, modelToWorld)) {
+				modelBoxes, modelToWorld, TrainCullingService.DEBUG_MODEL_BODY)) {
 			ci.cancel();
 		}
 	}

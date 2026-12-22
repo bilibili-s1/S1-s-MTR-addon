@@ -7,6 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import top.s1metro.s1mtr.service.RenderedGeometryCapture;
 import top.s1metro.s1mtr.service.S1mtrConfig;
 import top.s1metro.s1mtr.service.TextureWireframeService;
 
@@ -30,22 +31,45 @@ public abstract class StoredMatrixTransformationsMixin {
 			at = @At("HEAD")
 	)
 	private void s1mtr$pushDeferredAnchor(GraphicsHolder graphicsHolder, Vector3d cameraPos, CallbackInfo ci) {
-		if (!S1mtrConfig.debugGeometryEnabled() || graphicsHolder == null) {
+		// transform 内部的初始 translate 不是“手动平移到锚点”，标记后让平移探测跳过
+		RenderedGeometryCapture.s1mtr$setInStoredTransform(true);
+		if (graphicsHolder == null) {
+			return;
+		}
+		final boolean capture = RenderedGeometryCapture.s1mtr$captureEnabled();
+		final boolean debugPlanes = S1mtrConfig.debugGeometryEnabled();
+		if (!capture && !debugPlanes) {
 			return;
 		}
 		final StoredMatrixTransformationsAccessor acc = (StoredMatrixTransformationsAccessor) (Object) this;
 		if (!acc.s1mtr$useDefaultOffset()) {
 			return;
 		}
-		final long key = TextureWireframeService.s1mtr$resolveAnchorKey(
-				acc.s1mtr$getInitialTranslateX(),
-				acc.s1mtr$getInitialTranslateY(),
-				acc.s1mtr$getInitialTranslateZ());
+		final double ax = acc.s1mtr$getInitialTranslateX();
+		final double ay = acc.s1mtr$getInitialTranslateY();
+		final double az = acc.s1mtr$getInitialTranslateZ();
+		final long key = TextureWireframeService.s1mtr$resolveAnchorKey(ax, ay, az);
 		if (key == TextureWireframeService.NO_TARGET) {
+			if (capture) {
+				RenderedGeometryCapture.s1mtr$noteAnchorMiss();
+			}
 			return;
 		}
 		// transform 内部紧接着会 push() 一次，lambda 末尾 pop()；记录 push 后的深度用于配对弹出
 		final int depth = ((GraphicsHolderAccessor) (Object) graphicsHolder).s1mtr$getMatrixPushes() + 1;
-		TextureWireframeService.s1mtr$pushDeferredAnchor(graphicsHolder, depth, key);
+		if (debugPlanes) {
+			TextureWireframeService.s1mtr$pushDeferredAnchor(graphicsHolder, depth, key);
+		}
+		if (capture) {
+			RenderedGeometryCapture.s1mtr$pushDeferredAnchor(graphicsHolder, depth, key, ax, ay, az);
+		}
+	}
+
+	@Inject(
+			method = "transform(Lorg/mtr/mapping/mapper/GraphicsHolder;Lorg/mtr/mapping/holder/Vector3d;)V",
+			at = @At("RETURN")
+	)
+	private void s1mtr$clearStoredTransformFlag(GraphicsHolder graphicsHolder, Vector3d cameraPos, CallbackInfo ci) {
+		RenderedGeometryCapture.s1mtr$setInStoredTransform(false);
 	}
 }

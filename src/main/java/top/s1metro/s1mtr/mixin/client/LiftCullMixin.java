@@ -88,7 +88,6 @@ public abstract class LiftCullMixin {
 		final boolean highPerf = S1mtrConfig.trainCullingHighPerf();
 		final boolean debug = S1mtrConfig.debugGeometryEnabled();
 		final Vector4f tmp = new Vector4f();
-		final double[][] corners = debug ? new double[8][3] : null;
 
 		for (MinecraftClientData.LiftWrapper wrapper : MinecraftClientData.getInstance().liftWrapperList.values()) {
 			final Lift lift = wrapper.getLift();
@@ -177,6 +176,9 @@ public abstract class LiftCullMixin {
 			wrapper.shouldRender = !culled;
 
 			if (debug) {
+				// 每部电梯必须使用独立的角点数组：DebugBox 保存的是引用，
+				// 复用同一个数组会让所有电梯的调试盒都指向最后一部电梯的位置（多部电梯的框叠成一个）
+				final double[][] corners = new double[8][3];
 				for (int i = 0; i < 8; i++) {
 					tmp.set((float) (((i & 1) == 0) ? box[0] : box[3]),
 							(float) (((i & 2) == 0) ? box[1] : box[4]),

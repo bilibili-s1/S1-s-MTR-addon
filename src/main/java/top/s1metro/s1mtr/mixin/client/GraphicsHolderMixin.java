@@ -8,6 +8,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import top.s1metro.s1mtr.service.RenderedGeometryCapture;
 import top.s1metro.s1mtr.service.S1mtrConfig;
 import top.s1metro.s1mtr.service.TextureWireframeService;
 
@@ -58,8 +59,20 @@ public abstract class GraphicsHolderMixin {
 		final GraphicsHolder self = (GraphicsHolder) (Object) this;
 		final int pushes = ((GraphicsHolderAccessor) (Object) this).s1mtr$getMatrixPushes();
 		TextureWireframeService.s1mtr$popDeferredAnchor(self, pushes);
+		RenderedGeometryCapture.s1mtr$popDeferredAnchor(self, pushes);
 		if (pushes <= 1) {
 			TextureWireframeService.s1mtr$clearImmediate();
+			RenderedGeometryCapture.s1mtr$clearImmediate();
 		}
+	}
+
+	/**
+	 * 顶点几何捕获归属探测：PIDS 等未走 StoredMatrixTransformations 的延迟渲染会直接把
+	 * GraphicsHolder 平移到方块锚点（pos - cameraPos + 0.5），在这里识别并建立临时上下文。
+	 */
+	@Inject(method = "translate(DDD)V", at = @At("HEAD"))
+	private void s1mtr$probeTranslate(double x, double y, double z, CallbackInfo ci) {
+		final int pushes = ((GraphicsHolderAccessor) (Object) this).s1mtr$getMatrixPushes();
+		RenderedGeometryCapture.s1mtr$probeTranslate((GraphicsHolder) (Object) this, pushes, x, y, z);
 	}
 }

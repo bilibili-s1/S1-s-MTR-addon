@@ -79,6 +79,12 @@ public final class S1mtrConfig {
 	 */
 	public int debugPrecision = 1;
 
+	/**
+	 * 调试：自动合并调试文字。开启时远景（>16 格）屏内标签压缩为 more+N、屏外标签按 8 个方向
+	 * 汇总为 there has N items here；关闭时所有标签逐条显示。默认开启。
+	 */
+	public boolean debugAutoMergeLabels = true;
+
 	private static final S1mtrConfig INSTANCE = new S1mtrConfig();
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
@@ -119,6 +125,7 @@ public final class S1mtrConfig {
 				INSTANCE.debugInvertRender = parsed.debugInvertRender;
 				INSTANCE.debugSilhouetteMode = parsed.debugSilhouetteMode;
 				INSTANCE.debugPrecision = clampInt(parsed.debugPrecision, 0, 4, 1);
+				INSTANCE.debugAutoMergeLabels = parsed.debugAutoMergeLabels;
 			}
 		} catch (Exception e) {
 			top.s1metro.s1mtr.S1mtraddon.LOGGER.warn("无法读取 s1mtr 配置,使用默认值: {}", e.getMessage());
@@ -196,6 +203,11 @@ public final class S1mtrConfig {
 	/** 调试：轮廓模式（列车按真实判定几何投影绘制，而非估算8角盒）。 */
 	public static boolean debugSilhouetteMode() {
 		return INSTANCE.debugSilhouetteMode;
+	}
+
+	/** 调试：自动合并调试文字（远景 more+N / 屏外方向汇总 there has N items here）。 */
+	public static boolean debugAutoMergeLabels() {
+		return debugMode() && INSTANCE.debugAutoMergeLabels;
 	}
 
 	/**

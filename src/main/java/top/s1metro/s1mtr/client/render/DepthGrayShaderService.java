@@ -80,9 +80,9 @@ public final class DepthGrayShaderService {
 			program = new ShaderProgram(factory, SHADER_NAME, format);
 			cachedFormat = format;
 			cachedFactory = factory;
-		} catch (Exception e) {
+		} catch (Throwable e) {
 			failed = true;
-			S1mtraddon.LOGGER.warn("s1mtr 灰度深度着色器加载失败，0档灰度深度将不生效: {}", e.getMessage());
+			S1mtraddon.LOGGER.warn("s1mtr 灰度深度着色器加载失败，0档灰度深度将不生效: {}", e.toString());
 		}
 		return program;
 	}

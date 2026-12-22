@@ -37,18 +37,25 @@ public final class TextureWireframeService {
 	private static final double ANCHOR_HORIZ_EPS = 0.75;
 	private static final double ANCHOR_VERT_EPS = 1.6;
 	/** 无上下文兜底：贴图中心距目标中心的极紧半径（格）。 */
-	private static final double FALLBACK_RADIUS = 1.0;
+	private static final double FALLBACK_RADIUS = 0.75;
 	/** 超过该帧数未再渲染的装饰目标/平面缓存视为失效。 */
 	private static final int TARGET_TTL_FRAMES = 120;
 	/** 单块装饰每帧最多累计的贴图四边形数，防异常绘制撑爆缓存。 */
 	private static final int MAX_QUADS_PER_TARGET = 1024;
+	/** 单个贴图四边形（合并后的平面）单侧最大尺寸（格）：正常标牌/站名远小于此，超过视为错归。 */
+	private static final double MAX_PLANE_EXTENT = 6.0;
+	/** 贴图四边形中心距所属方块锚点的最大水平距离（格）：超出说明归属错了（如列车/邻近物件）。 */
+	private static final double MAX_PLANE_DIST = 4.5;
+	/** 垂直方向放宽（站名牌可带上抬 yOffset）。 */
+	private static final double MAX_PLANE_DIST_VERTICAL = 6.0;
 	/** 平面合并容差：法线点积阈值与沿法线的层间距（格，含文字/图标相对底板的微小偏移）。 */
 	private static final double NORMAL_MERGE_DOT = 0.98;
 	private static final double PLANE_MERGE_OFFSET = 0.35;
 
 	private static final class Target {
 		final long key;
-		final double x, y, z;
+		/** 锚点（可随手动偏移变化，登记时同步更新）。 */
+		double x, y, z;
 		final String rendererName;
 		int lastSeenFrame;
 
@@ -120,7 +127,31 @@ public final class TextureWireframeService {
 			targets.put(key, new Target(key, x, y, z, rendererName, serial));
 		} else {
 			t.lastSeenFrame = serial;
+			// 锚点可能随手动偏移/支架高度变化：始终同步，保证贴图/模型归属判定准确
+			if (t.x != x || t.y != y || t.z != z) {
+				t.x = x;
+				t.y = y;
+				t.z = z;
+			}
 		}
+	}
+
+	/**
+	 * 该方块是否存在有效登记目标（最近仍在渲染）。供"渲染变换锚点 → 所属方块"的 O(1) 反查使用。
+	 */
+	public static boolean s1mtr$hasTarget(long key) {
+		final Target t = targets.get(key);
+		if (t == null) {
+			return false;
+		}
+		final int serial = DepthCullingService.get().s1mtr$frameSerial();
+		return serial - t.lastSeenFrame <= TARGET_TTL_FRAMES;
+	}
+
+	/** 调试用：取目标方块登记的渲染器类名。 */
+	public static String s1mtr$getTargetRendererName(long key) {
+		final Target t = targets.get(key);
+		return t == null ? "?" : t.rendererName;
 	}
 
 	/**
@@ -133,24 +164,106 @@ public final class TextureWireframeService {
 			return NO_TARGET;
 		}
 		final int serial = DepthCullingService.get().s1mtr$frameSerial();
+		final int px = (int) Math.floor(ax);
+		final int py = (int) Math.floor(ay);
+		final int pz = (int) Math.floor(az);
+		// MTR 装饰锚点水平方向恒为方块中心 pos+0.5：先查同一列（6 次 Map 查询），
+		// 在列内选垂直距离最近的目标（同距优先锚点所在方块行本身），不能按固定顺序命中即返回：
+		// PSD 门上下半格、顶盖与门扇上下相邻，锚点 y 差 0.5~1.5 格都落在 1.6 容差内，
+		// 按顺序先查上方会把下半格几何归到上半格/顶盖上，导致盒过高、尺寸随动画变化。
 		long bestKey = NO_TARGET;
-		double bestD2 = ANCHOR_HORIZ_EPS * ANCHOR_HORIZ_EPS + 1.0e-9;
-		for (Target t : targets.values()) {
-			if (serial - t.lastSeenFrame > TARGET_TTL_FRAMES) {
+		double bestVert = ANCHOR_VERT_EPS + 1.0e-9;
+		boolean bestOwn = false;
+		for (int dy = -2; dy <= 3; dy++) {
+			final int by = py - dy;
+			final Target t = targets.get(TrainCullingService.s1mtr$packBlockPos(px, by, pz));
+			if (t == null || serial - t.lastSeenFrame > TARGET_TTL_FRAMES) {
 				continue;
 			}
-			if (Math.abs(ay - t.y) > ANCHOR_VERT_EPS) {
+			final double vert = Math.abs(ay - t.y);
+			if (vert > bestVert + 1.0e-6) {
 				continue;
 			}
-			final double dx = ax - t.x;
-			final double dz = az - t.z;
-			final double d2 = dx * dx + dz * dz;
-			if (d2 <= bestD2) {
-				bestD2 = d2;
+			final double ddx = ax - t.x;
+			final double ddz = az - t.z;
+			if (ddx * ddx + ddz * ddz > ANCHOR_HORIZ_EPS * ANCHOR_HORIZ_EPS + 1.0e-9) {
+				continue;
+			}
+			final boolean own = by == py;
+			if (bestKey == NO_TARGET || vert < bestVert - 1.0e-6
+					|| (Math.abs(vert - bestVert) <= 1.0e-6 && own && !bestOwn)) {
 				bestKey = t.key;
+				bestVert = vert;
+				bestOwn = own;
+			}
+		}
+		if (bestKey != NO_TARGET) {
+			return bestKey;
+		}
+		double bestD2 = ANCHOR_HORIZ_EPS * ANCHOR_HORIZ_EPS + 1.0e-9;
+		for (int dx = -1; dx <= 1; dx++) {
+			for (int dz = -1; dz <= 1; dz++) {
+				if (dx == 0 && dz == 0) {
+					continue;
+				}
+				for (int dy = -2; dy <= 3; dy++) {
+					final Target t = targets.get(TrainCullingService.s1mtr$packBlockPos(px + dx, py - dy, pz + dz));
+					if (t == null || serial - t.lastSeenFrame > TARGET_TTL_FRAMES) {
+						continue;
+					}
+					if (Math.abs(ay - t.y) > ANCHOR_VERT_EPS) {
+						continue;
+					}
+					final double ddx = ax - t.x;
+					final double ddz = az - t.z;
+					final double d2 = ddx * ddx + ddz * ddz;
+					if (d2 <= bestD2) {
+						bestD2 = d2;
+						bestKey = t.key;
+					}
+				}
 			}
 		}
 		return bestKey;
+	}
+
+	/**
+	 * 手动平移到方块锚点的延迟渲染（如 PIDS 未走 StoredMatrixTransformations，直接在
+	 * GraphicsHolder 上 {@code translate(pos - cameraPos + 0.5)}）归属解析：
+	 * 只认“平移后世界位置正落在该方块自身锚点上”的目标（水平 0.05 格、垂直 1.0 格内），
+	 * 且目标方块坐标必须是平移位置所在方块本身——轨道/节点等非装饰渲染同样会平移到
+	 * 各自方块中心，但那些位置没有登记目标，从而不会被误归属到相邻装饰上。
+	 */
+	public static long s1mtr$resolveAnchorKeyTight(double ax, double ay, double az) {
+		if (targets.isEmpty()) {
+			return NO_TARGET;
+		}
+		final int serial = DepthCullingService.get().s1mtr$frameSerial();
+		// +1e-4 抵消相机相对平移往返的浮点误差（整数坐标可能变成 63.999999999）
+		final int px = (int) Math.floor(ax + 1.0e-4);
+		final int py = (int) Math.floor(ay + 1.0e-4);
+		final int pz = (int) Math.floor(az + 1.0e-4);
+		final Target t = targets.get(TrainCullingService.s1mtr$packBlockPos(px, py, pz));
+		if (t == null || serial - t.lastSeenFrame > TARGET_TTL_FRAMES) {
+			return NO_TARGET;
+		}
+		if (Math.abs(ax - t.x) <= 0.05 && Math.abs(az - t.z) <= 0.05
+				&& Math.abs(ay - t.y) <= 1.0) {
+			return t.key;
+		}
+		return NO_TARGET;
+	}
+
+	/** 取某登记目标的锚点坐标（世界坐标），供顶点捕获上下文使用。 */
+	public static boolean s1mtr$getTargetAnchor(long key, double[] out) {
+		final Target t = targets.get(key);
+		if (t == null || out == null || out.length < 3) {
+			return false;
+		}
+		out[0] = t.x;
+		out[1] = t.y;
+		out[2] = t.z;
+		return true;
 	}
 
 	public static void s1mtr$pushDeferredAnchor(GraphicsHolder holder, int depth, long key) {
@@ -252,6 +365,13 @@ public final class TextureWireframeService {
 			return;
 		}
 
+		// 错归/异常四边形过滤：非有限值、单侧过大（跨好几格）、离所属方块太远的贴图一律丢弃。
+		// 这些四边形既不可能是该装饰的真实文字平面，又会在屏幕上画出"多余判定线"。
+		final Target target = targets.get(targetKey);
+		if (target != null && !s1mtr$planeSane(quad, cx, cy, cz, target)) {
+			return;
+		}
+
 		final RawPlane raw = planes.computeIfAbsent(targetKey, k -> new RawPlane());
 		if (raw.serial != serial) {
 			raw.serial = serial;
@@ -281,6 +401,13 @@ public final class TextureWireframeService {
 		if (targets.size() < 128) {
 			return;
 		}
+		if (serial == lastPruneSerial) {
+			return;
+		}
+		lastPruneSerial = serial;
+		if (serial % 60 != 0) {
+			return;
+		}
 		final Iterator<Map.Entry<Long, Target>> it = targets.entrySet().iterator();
 		while (it.hasNext()) {
 			final Map.Entry<Long, Target> e = it.next();
@@ -289,6 +416,36 @@ public final class TextureWireframeService {
 				planes.remove(e.getKey());
 			}
 		}
+	}
+
+	private static int lastPruneSerial = Integer.MIN_VALUE;
+
+	/**
+	 * 贴图四边形是否可信：坐标有限、单侧尺寸不超过 {@link #MAX_PLANE_EXTENT}、
+	 * 中心离所属方块锚点不超过 {@link #MAX_PLANE_DIST}。
+	 */
+	private static boolean s1mtr$planeSane(double[][] quad, double cx, double cy, double cz, Target target) {
+		double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+		double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+		for (double[] p : quad) {
+			for (double v : p) {
+				if (!Double.isFinite(v)) {
+					return false;
+				}
+			}
+			if (p[0] < minX) minX = p[0];
+			if (p[1] < minY) minY = p[1];
+			if (p[2] < minZ) minZ = p[2];
+			if (p[0] > maxX) maxX = p[0];
+			if (p[1] > maxY) maxY = p[1];
+			if (p[2] > maxZ) maxZ = p[2];
+		}
+		if (maxX - minX > MAX_PLANE_EXTENT || maxY - minY > MAX_PLANE_EXTENT || maxZ - minZ > MAX_PLANE_EXTENT) {
+			return false;
+		}
+		return Math.abs(cx - target.x) <= MAX_PLANE_DIST
+				&& Math.abs(cy - target.y) <= MAX_PLANE_DIST_VERTICAL
+				&& Math.abs(cz - target.z) <= MAX_PLANE_DIST;
 	}
 
 	/** 四边形法线（单位向量）；退化返回 null。 */
@@ -394,6 +551,10 @@ public final class TextureWireframeService {
 
 		final List<double[][]> result = new ArrayList<>();
 		for (Cluster c : clusters) {
+			// 合并后平面单侧过大：说明该方块被错归了远处的贴图（如列车/邻接标牌），整类丢弃
+			if (c.maxU - c.minU > MAX_PLANE_EXTENT || c.maxV - c.minV > MAX_PLANE_EXTENT) {
+				continue;
+			}
 			double[][] rect = new double[4][3];
 			final double[][] uv = {
 					{c.minU, c.minV}, {c.maxU, c.minV}, {c.maxU, c.maxV}, {c.minU, c.maxV}

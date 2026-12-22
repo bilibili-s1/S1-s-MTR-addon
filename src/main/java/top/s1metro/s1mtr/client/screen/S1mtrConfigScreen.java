@@ -48,6 +48,7 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 	private ButtonWidgetExtension debugObstructedWireframeButton;
 	private ButtonWidgetExtension debugInvertRenderButton;
 	private ButtonWidgetExtension debugSilhouetteModeButton;
+	private ButtonWidgetExtension debugAutoMergeLabelsButton;
 	private DebugPrecisionSlider debugPrecisionSlider;
 
 	// 标签页按钮
@@ -171,6 +172,13 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		addChild(new ClickableWidget(debugPrecisionSlider));
 		debugLabels.add(new Label(panelX + 24, panelY + 220, 150, 18, "gui.s1mtr.config.debug_precision.tooltip"));
 
+		debugAutoMergeLabelsButton = new ButtonWidgetExtension(
+				panelX + 180, panelY + 250, 100, 18,
+				toggleLabel("gui.s1mtr.config.debug_auto_merge_labels", S1mtrConfig.get().debugAutoMergeLabels).getString(),
+				button -> toggleDebugAutoMergeLabels());
+		addChild(new ClickableWidget(debugAutoMergeLabelsButton));
+		debugLabels.add(new Label(panelX + 24, panelY + 250, 150, 18, "gui.s1mtr.config.debug_auto_merge_labels.tooltip"));
+
 		saveButton = new ButtonWidgetExtension(panelX + panelW / 2 - 70, panelY + panelH - 44, 140, 20,
 				TextHelper.translatable("gui.s1mtr.config.save"), button -> saveConfig());
 		addChild(new ClickableWidget(saveButton));
@@ -200,6 +208,7 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		debugObstructedWireframeButton.setVisibleMapped(debugVisible);
 		debugInvertRenderButton.setVisibleMapped(debugVisible);
 		debugSilhouetteModeButton.setVisibleMapped(debugVisible);
+		debugAutoMergeLabelsButton.setVisibleMapped(debugVisible);
 		debugPrecisionSlider.setVisibleMapped(debugVisible);
 	}
 
@@ -251,6 +260,12 @@ public class S1mtrConfigScreen extends MTRScreenBase {
 		S1mtrConfig.get().debugSilhouetteMode = !S1mtrConfig.get().debugSilhouetteMode;
 		S1mtrConfig.save();
 		debugSilhouetteModeButton.setMessage2(toggleLabel("gui.s1mtr.config.debug_silhouette_mode", S1mtrConfig.debugSilhouetteMode()));
+	}
+
+	private void toggleDebugAutoMergeLabels() {
+		S1mtrConfig.get().debugAutoMergeLabels = !S1mtrConfig.get().debugAutoMergeLabels;
+		S1mtrConfig.save();
+		debugAutoMergeLabelsButton.setMessage2(toggleLabel("gui.s1mtr.config.debug_auto_merge_labels", S1mtrConfig.get().debugAutoMergeLabels));
 	}
 
 	/**

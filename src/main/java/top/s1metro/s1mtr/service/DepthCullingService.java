@@ -15,6 +15,8 @@ import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.mtr.core.tool.Vector;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL12;
+import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL30;
 
 import java.nio.ByteBuffer;
@@ -95,6 +97,10 @@ public final class DepthCullingService {
 	private boolean depthReady = false;
 	/** 本帧是否已完成深度回读。 */
 	private boolean readbackDone = false;
+	/** 诊断：blit / 回读失败只提示一次，便于定位「灰度深度图不显示」且不刷屏。 */
+	private boolean depthBlitFailLogged = false;
+	private boolean depthReadbackFailLogged = false;
+	private boolean depthReadyLogged = false;
 
 	/** 世界渲染帧序号：beginFrame 每帧自增，供贴图平面采样等按帧去重。 */
 	private int frameSerial = 0;
@@ -102,6 +108,8 @@ public final class DepthCullingService {
 	/** 渲染线程复用的投影/裁剪临时向量：HUD 逐棱逐点投影不再每次 new Vector4f，减少 GC 抖动。 */
 	private final Vector4f scratchClip = new Vector4f();
 	private final Vector4f scratchAux = new Vector4f();
+	/** 顶点级几何捕获专用暂存（与线框采样分开，避免互相覆盖）。 */
+	private final Vector4f scratchCapture = new Vector4f();
 
 	/** 轨道段体积判定复用的 8 角数组（逐段串行调用，避免每段每帧分配 9 个数组）。 */
 	private final double[][] scratchRailCorners = new double[8][3];
@@ -123,6 +131,25 @@ public final class DepthCullingService {
 	private int debugTexW = 0, debugTexH = 0;
 	/** 标记灰度纹理需要上传（深度回读完成后置位，HUD 渲染时消费）。 */
 	private boolean debugDepthDirty = false;
+	/* ===== HUD 灰度深度图：可采样的判定深度纹理 ===== */
+
+	/**
+	 * 灰度 HUD 采样的深度纹理（自建，与判定同源）。
+	 * <p>
+	 * {@link SimpleFramebuffer} 的深度附件是 <b>renderbuffer</b>，不是纹理：把
+	 * {@code getDepthAttachment()} 当纹理绑到采样器上时，OpenGL 的 texture / renderbuffer
+	 * 名字空间相互独立，实际会绑到"同数值的某个真实纹理"（多半是主画面颜色），
+	 * 表现为灰度图变成"给渲染好的画面套了层灰度滤镜"，与真正参与剔除的深度完全对不上。
+	 * 因此每次 blit 深度时额外把同一份地形深度复制到这张自建深度纹理，HUD 只采它。
+	 */
+	private int grayDepthTex = 0;
+	private int grayDepthFbo = 0;
+	private int grayDepthW = 0;
+	private int grayDepthH = 0;
+	/** 本帧可采样深度纹理是否已就绪（未开启灰度图/未 blit 成功时为 false）。 */
+	private boolean grayDepthReady = false;
+	private boolean grayTargetFailLogged = false;
+
 	/**
 	 * 是否走 CPU 逐像素灰度回退。默认关闭——1–4 档改由 {@code DepthGrayHudService} 用 GPU
 	 * 直接采样深度纹理铺屏，零 JNI 开销；只有着色器加载失败时才启用这条有掉帧代价的路径。
@@ -143,6 +170,8 @@ public final class DepthCullingService {
 	public void s1mtr$beginFrame(Camera camera, Matrix4f projMatrix) {
 		frameSerial++;
 		depthReady = false;
+		// 可采样深度纹理每帧先置无效：只有本帧 blit 成功，HUD 才允许采样（避免相机异常时用旧灰度配新判定框）
+		grayDepthReady = false;
 		readbackDone = false;
 		targetEye = null;
 		// 矩阵无条件捕获：线框投影只跟相机走，不能依赖深度 blit 是否成功，
@@ -240,9 +269,115 @@ public final class DepthCullingService {
 			bufWidth = tw;
 			bufHeight = th;
 			depthReady = true;
-		} catch (Throwable ignored) {
+			// 灰度 HUD 需要一份"可被采样器读取"的深度纹理：主画面深度再 blit 一份到自建纹理，
+			// 保证 HUD 上看到的灰度就是判定用的同一份地形深度（同一帧、同一 blit 源）。
+			if (S1mtrConfig.debugDepthOverlayEnabled()) {
+				s1mtr$blitGrayDepth(main, tw, th, prevFbo);
+			}
+			if (S1mtrConfig.debugMode() && !depthReadyLogged) {
+				depthReadyLogged = true;
+				top.s1metro.s1mtr.S1mtraddon.LOGGER.info("[s1depth] 深度 blit 就绪 {}x{}（判定用 renderbuffer id={}，灰度采样纹理 id={}）", tw, th,
+						depthTarget.getDepthAttachment(), grayDepthTex);
+			}
+		} catch (Throwable t) {
 			depthReady = false;
+			if (S1mtrConfig.debugMode() && !depthBlitFailLogged) {
+				depthBlitFailLogged = true;
+				top.s1metro.s1mtr.S1mtraddon.LOGGER.warn("[s1depth] 深度 blit 失败，灰度深度图/高性能剔除不可用: {}", t.toString());
+			}
 		}
+	}
+
+	/**
+	 * 把主画面地形深度复制到自建可采样深度纹理，供 HUD 灰度图采样。
+	 * <p>
+	 * 与判定共用同一次深度源（地形 pass 结束时的主帧缓冲深度），所以灰度图上的遮挡轮廓
+	 * 就是判定实际看到的东西：像素更亮 = 判定认为那里更远。
+	 */
+	private void s1mtr$blitGrayDepth(Framebuffer main, int tw, int th, int prevFbo) {
+		try {
+			if (!s1mtr$ensureGrayDepthTarget(tw, th)) {
+				return;
+			}
+			GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, main.fbo);
+			GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, grayDepthFbo);
+			GL11.glClearDepth(1.0D);
+			GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
+			GlStateManager._glBlitFrameBuffer(
+					0, 0, main.textureWidth, main.textureHeight,
+					0, 0, tw, th,
+					GL11.GL_DEPTH_BUFFER_BIT, GL11.GL_NEAREST);
+			grayDepthReady = true;
+		} catch (Throwable t) {
+			if (S1mtrConfig.debugMode() && !grayTargetFailLogged) {
+				grayTargetFailLogged = true;
+				top.s1metro.s1mtr.S1mtraddon.LOGGER.warn("[s1gray] 灰度深度纹理 blit 失败，灰度图不可用: {}", t.toString());
+			}
+		} finally {
+			GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevFbo);
+			GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevFbo);
+		}
+	}
+
+	/** 建立/调整自建的可采样深度纹理与 FBO（尺寸随精度档位变化）。 */
+	private boolean s1mtr$ensureGrayDepthTarget(int w, int h) {
+		if (grayDepthTex != 0 && grayDepthFbo != 0 && w == grayDepthW && h == grayDepthH) {
+			return true;
+		}
+		try {
+			if (grayDepthTex == 0) {
+				grayDepthTex = GL11.glGenTextures();
+			}
+			if (grayDepthFbo == 0) {
+				grayDepthFbo = GL30.glGenFramebuffers();
+			}
+			final int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+			GL11.glBindTexture(GL11.GL_TEXTURE_2D, grayDepthTex);
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+			// 必须关闭阴影比较：开启比较模式时 texture() 返回 0/1 二值，灰度图会变成纯黑白剪影
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL14.GL_TEXTURE_COMPARE_MODE, GL11.GL_NONE);
+			GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL14.GL_DEPTH_COMPONENT24, w, h, 0,
+					GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, (ByteBuffer) null);
+			GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
+
+			final int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
+			GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, grayDepthFbo);
+			GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_DEPTH_ATTACHMENT,
+					GL11.GL_TEXTURE_2D, grayDepthTex, 0);
+			GL11.glDrawBuffer(GL11.GL_NONE);
+			GL11.glReadBuffer(GL11.GL_NONE);
+			final int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+			GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, prevFbo);
+			if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
+				return false;
+			}
+			grayDepthW = w;
+			grayDepthH = h;
+			return true;
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/** 释放自建灰度深度目标（驱动不支持或尺寸反复异常时）。 */
+	private void s1mtr$releaseGrayDepthTarget() {
+		try {
+			if (grayDepthFbo != 0) {
+				GL30.glDeleteFramebuffers(grayDepthFbo);
+			}
+			if (grayDepthTex != 0) {
+				GL11.glDeleteTextures(grayDepthTex);
+			}
+		} catch (Throwable ignored) {
+		}
+		grayDepthFbo = 0;
+		grayDepthTex = 0;
+		grayDepthW = 0;
+		grayDepthH = 0;
+		grayDepthReady = false;
 	}
 
 	/**
@@ -273,13 +408,6 @@ public final class DepthCullingService {
 		if (!depthReady) {
 			return null;
 		}
-		// 相机在方块内：深度图近处全是表面，判定不可信，与旧逻辑同口径直接视为可见
-		if (client.world != null) {
-			BlockPos camBlock = BlockPos.ofFloored(camPos.x, camPos.y, camPos.z);
-			if (!client.world.getBlockState(camBlock).isAir()) {
-				return true;
-			}
-		}
 		// 超远距离直接判不可见，与旧射线逻辑的 CULL_DIST_SQ 一致
 		final double dx = camPos.x - cx;
 		final double dy = camPos.y - cy;
@@ -299,6 +427,9 @@ public final class DepthCullingService {
 		}
 		return s1mtr$carRegionVisible(cx, cy, cz, carLength, carWidth, headPos, tailPos);
 	}
+
+	/** 单位模型矩阵：体积判定复用到纯世界坐标盒时使用（局部盒 == 世界盒）。 */
+	private static final Matrix4f IDENTITY = new Matrix4f();
 
 	/**
 	 * 大模型部件数阈值：精细 bbmodel（如 a_train 数百个 element）在低分深度图上
@@ -379,6 +510,89 @@ public final class DepthCullingService {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * 世界 AABB 的体积可见性判定——与列车 {@code s1mtr$carModelVisible} 完全同一套逐像素
+	 * 视线-AABB slab 求交（只是把模型矩阵换成单位矩阵，局部盒即世界盒）。
+	 * <p>
+	 * 供装饰/静态物件复用：点采样（9 点）会把"柱子之间整片可见"的大装饰误判成整件被挡，
+	 * 统一到体积判定后，装饰与列车、灰度深度图三者同口径。
+	 *
+	 * @return {@code null} = 深度不可用（调用方回退射线/点采样）；true/false = 可见/被挡
+	 */
+	public Boolean s1mtr$testWorldBoxVisible(MinecraftClient client, Vec3d camPos,
+											 double minX, double minY, double minZ,
+											 double maxX, double maxY, double maxZ) {
+		if (!depthReady || depthBuffer == null || client == null) {
+			return null;
+		}
+		// 注意："相机在方块内直接放行"只属于射线剔除路径的保护——DDA 从相机出发、起点落在
+		// 方块内会立刻命中自身而误判为遮挡。深度路径逐像素比较，不存在该问题，故不再放行。
+		final double dx = camPos.x - (minX + maxX) * 0.5;
+		final double dy = camPos.y - (minY + maxY) * 0.5;
+		final double dz = camPos.z - (minZ + maxZ) * 0.5;
+		if (dx * dx + dy * dy + dz * dz > MAX_DIST_SQ) {
+			return false;
+		}
+		s1mtr$readback();
+		if (!depthReady) {
+			return null;
+		}
+		final double[] box = {minX, minY, minZ, maxX, maxY, maxZ};
+		// 逐像素复核的代价上限：屏幕足迹过大时不做扫描，直接按可见处理。
+		// 大件（雨棚/整排接触网）本来就不该靠低分点采样剔，宁可多渲染也绝不误剔。
+		if (s1mtr$screenAreaPixels(box) > MAX_VERIFY_PIXELS) {
+			return true;
+		}
+		return s1mtr$localBoxVisible(box, IDENTITY,
+				camX, camY, camZ,
+				rayAx, rayAy, rayAz, rayBx, rayBy, rayBz, rayCx, rayCy, rayCz,
+				projectionMatrix.m22(), projectionMatrix.m32());
+	}
+
+	/** 体积复核的屏幕足迹上限（低分缓冲像素数）；超过则不做逐像素扫描。 */
+	private static final int MAX_VERIFY_PIXELS = 16384;
+
+	/**
+	 * 世界盒投影到深度缓冲后的像素数（仅用于给逐像素复核设代价上限）。
+	 * 跨近平面时返回 {@link Integer#MAX_VALUE}（等效"不复核"）。
+	 */
+	private int s1mtr$screenAreaPixels(double[] box) {
+		float nxMin = Float.POSITIVE_INFINITY, nxMax = Float.NEGATIVE_INFINITY;
+		float nyMin = Float.POSITIVE_INFINITY, nyMax = Float.NEGATIVE_INFINITY;
+		int inFront = 0, behind = 0;
+		final Vector4f clip = new Vector4f();
+		for (int i = 0; i < 8; i++) {
+			clip.set((float) ((i & 1) == 0 ? box[0] : box[3]) - (float) camX,
+					(float) ((i & 2) == 0 ? box[1] : box[4]) - (float) camY,
+					(float) ((i & 4) == 0 ? box[2] : box[5]) - (float) camZ, 1.0f);
+			viewRotation.transform(clip);
+			projectionMatrix.transform(clip);
+			if (clip.w <= 1.0e-3f) {
+				behind++;
+				continue;
+			}
+			inFront++;
+			final float invW = 1.0f / clip.w;
+			final float nx = clip.x * invW;
+			final float ny = clip.y * invW;
+			if (nx < nxMin) nxMin = nx;
+			if (nx > nxMax) nxMax = nx;
+			if (ny < nyMin) nyMin = ny;
+			if (ny > nyMax) nyMax = ny;
+		}
+		if (inFront == 0) {
+			return 0;
+		}
+		if (behind > 0) {
+			return Integer.MAX_VALUE;
+		}
+		final int x0 = MathHelper.clamp((int) Math.floor((nxMin * 0.5f + 0.5f) * bufWidth), 0, bufWidth - 1);
+		final int x1 = MathHelper.clamp((int) Math.ceil((nxMax * 0.5f + 0.5f) * bufWidth), 0, bufWidth - 1);
+		final int y0 = MathHelper.clamp((int) Math.floor((nyMin * 0.5f + 0.5f) * bufHeight), 0, bufHeight - 1);
+		final int y1 = MathHelper.clamp((int) Math.ceil((nyMax * 0.5f + 0.5f) * bufHeight), 0, bufHeight - 1);
+		return Math.max(0, (x1 - x0 + 1)) * Math.max(0, (y1 - y0 + 1));
 	}
 
 	/**
@@ -616,6 +830,10 @@ public final class DepthCullingService {
 			s1mtr$updateDebugDepthTexture();
 		} catch (Throwable t) {
 			depthReady = false;
+			if (S1mtrConfig.debugMode() && !depthReadbackFailLogged) {
+				depthReadbackFailLogged = true;
+				top.s1metro.s1mtr.S1mtraddon.LOGGER.warn("[s1depth] 深度回读失败，灰度深度图/高性能剔除不可用: {}", t.toString());
+			}
 		}
 	}
 
@@ -698,40 +916,21 @@ public final class DepthCullingService {
 		if (!depthReady || depthBuffer == null) {
 			return null;
 		}
-		final double rearX = (rearAx + rearBx) * 0.5;
-		final double rearZ = (rearAz + rearBz) * 0.5;
-		final double frontX = (frontAx + frontBx) * 0.5;
-		final double frontZ = (frontAz + frontBz) * 0.5;
-		final double dx = frontX - rearX;
-		final double dz = frontZ - rearZ;
-		final double len = Math.sqrt(dx * dx + dz * dz);
-		final double ux = len > 1.0e-6 ? dx / len : 1.0;
-		final double uz = len > 1.0e-6 ? dz / len : 0.0;
-		final double rx = -uz, rz = ux;
-		final double cx = (rearX + frontX) * 0.5;
-		final double cy = (rearY + frontY) * 0.5;
-		final double cz = (rearZ + frontZ) * 0.5;
-		// 横向半宽：取两端角点到中轴的最大偏移（MTR 传入的是轨道真实左右边界）
-		double halfR = Math.max(
-				Math.abs((rearAx - rearX) * rx + (rearAz - rearZ) * rz),
-				Math.abs((rearBx - rearX) * rx + (rearBz - rearZ) * rz));
-		halfR = Math.max(halfR, Math.abs((frontAx - frontX) * rx + (frontAz - frontZ) * rz));
-		halfR = Math.max(halfR, Math.abs((frontBx - frontX) * rx + (frontBz - frontZ) * rz));
-		halfR = Math.max(halfR, 0.4);
-		// 高度半尺寸：两端高度差的一半 + 轨道模型厚度余量（宁可漏剔）
-		final double halfY = Math.abs(frontY - rearY) * 0.5 + 0.3;
-		final double halfU = Math.max(len * 0.5, 0.25);
-
-		final double[][] corners = scratchRailCorners;
-		for (int i = 0; i < 8; i++) {
-			final double au = (i & 1) == 0 ? -halfU : halfU;
-			final double ar = (i & 2) == 0 ? -halfR : halfR;
-			final double ay = (i & 4) == 0 ? -halfY : halfY;
-			corners[i][0] = cx + ux * au + rx * ar;
-			corners[i][1] = cy + ay;
-			corners[i][2] = cz + uz * au + rz * ar;
-		}
-		return s1mtr$obbVisible(corners, cx, cy, cz, ux, uz, rx, rz, halfU, halfR, halfY);
+		// 轨道段判定用**整段轴对齐 AABB**（正交包围框），而不是沿走向的窄 OBB：
+		// MTR 传入的 4 个角点只是金属轨的左右边界，道床/枕木比它更宽；高度上它只描述轨道顶面，
+		// 而轨道模型是有实体高度的（道砟、桥面、侧线高架/接触网结构）。窄盒/薄片会让判定
+		// 明显小于真实模型，表现为"只有中间一条被剔、两侧/上方模型还在渲染"。
+		final double padXZ = TrainCullingService.RAIL_BOX_SIDE;
+		final double padYUp = TrainCullingService.RAIL_BOX_UP;
+		final double padYDown = TrainCullingService.RAIL_BOX_DOWN;
+		final double minX = Math.min(Math.min(rearAx, rearBx), Math.min(frontAx, frontBx)) - padXZ;
+		final double maxX = Math.max(Math.max(rearAx, rearBx), Math.max(frontAx, frontBx)) + padXZ;
+		final double minZ = Math.min(Math.min(rearAz, rearBz), Math.min(frontAz, frontBz)) - padXZ;
+		final double maxZ = Math.max(Math.max(rearAz, rearBz), Math.max(frontAz, frontBz)) + padXZ;
+		final double minY = Math.min(rearY, frontY) - padYDown;
+		final double maxY = Math.max(rearY, frontY) + padYUp;
+		return s1mtr$testWorldBoxVisible(MinecraftClient.getInstance(),
+				new Vec3d(camX, camY, camZ), minX, minY, minZ, maxX, maxY, maxZ);
 	}
 
 	/**
@@ -1023,13 +1222,32 @@ public final class DepthCullingService {
 		return false;
 	}
 
-	/** Sodium / Iris 下地形深度不写入原版主帧缓冲，深度路径不可用。 */
+	/**
+	 * 是否禁用 GPU 深度捕获。
+	 * <p>
+	 * Sodium 只替换区块渲染，地形仍写进原版主帧缓冲（带深度附件），深度 blit 照常可用；
+	 * Iris 只有在<b>真正启用光影包</b>时才会接管帧缓冲与深度（此时读到的是光影管线的中间深度，
+	 * 与最终画面不对应）。因此只在 Iris 光影包生效时禁用，Sodium / 未开光影的 Iris 都走深度路径。
+	 */
 	private static boolean s1mtr$incompatibleRenderer() {
 		try {
-			return net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("sodium")
-					|| net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("iris");
+			if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("iris")) {
+				return false;
+			}
+			return s1mtr$irisShaderPackInUse();
 		} catch (Throwable ignored) {
 			return true;
+		}
+	}
+
+	/** 反射查询 Iris 是否正在使用光影包；查询不到时返回 false，让 blit 失败自行 fail-open。 */
+	private static boolean s1mtr$irisShaderPackInUse() {
+		try {
+			final Class<?> apiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+			final Object api = apiClass.getMethod("getInstance").invoke(null);
+			return Boolean.TRUE.equals(apiClass.getMethod("isShaderPackInUse").invoke(api));
+		} catch (Throwable ignored) {
+			return false;
 		}
 	}
 
@@ -1138,9 +1356,14 @@ public final class DepthCullingService {
 		return depthReady && depthBuffer != null;
 	}
 
-	/** 深度纹理（GPU 铺屏用）：返回低分 FBO 的深度附件纹理 id，不可用返回 0。 */
+	/**
+	 * HUD 灰度图采样的深度纹理 id；不可用时返回 0（调用方跳过灰度层）。
+	 * <p>
+	 * 只返回自建的可采样深度纹理：{@code depthTarget.getDepthAttachment()} 是 renderbuffer，
+	 * 当纹理采样会绑到别的名字相同纹理上（表现为"画面套了层灰度滤镜"），不能用于采样。
+	 */
 	public int s1mtr$getDepthTextureId() {
-		return depthReady && depthTarget != null ? depthTarget.getDepthAttachment() : 0;
+		return depthReady && grayDepthReady && grayDepthTex != 0 ? grayDepthTex : 0;
 	}
 
 	/** 本帧投影矩阵 m22（GPU 深度线性化参数）。 */
@@ -1234,52 +1457,101 @@ public final class DepthCullingService {
 	}
 
 	/**
-	 * 判断一组屏幕角点对应的车厢是否被地形遮挡：采样包围盒中心在深度图中的深度，
-	 * 返回 [0..1] 的遮挡比例（1 = 完全遮住，0 = 完全可见）。
-	 * <p>完全遮住的红，没被遮的绿，中间过渡；与剔除判定的深度口径保持一致。
+	 * 判断一组屏幕角点对应的物件被地形遮挡的比例：8 个角点 + 中心点逐个采样深度图，
+	 * 返回被挡住的比例（1 = 全部采样点被挡，0 = 全部可见）。
+	 * <p>
+	 * 采样点集合与剔除判定（{@code s1mtr$isWorldBoxVisible} 的中心 + 8 角）完全一致，
+	 * 因此 HUD 上的颜色/occ 与"是否会被剔除"同口径：<b>occ=1.00 就等价于判定剔除</b>，
+	 * 不会再出现"灰度图/框显示没被挡，判定却说遮挡"的错位（旧实现只平摊成 1 个像素）。
 	 */
 	public float s1mtr$boxOcclusion(double[][] screenBox) {
 		if (!depthReady || depthBuffer == null || screenBox == null) {
 			return 0.0f;
 		}
+		final MinecraftClient client = MinecraftClient.getInstance();
+		final double sw = client == null ? 1 : client.getWindow().getScaledWidth();
+		final double sh = client == null ? 1 : client.getWindow().getScaledHeight();
+		int total = 0;
+		int occluded = 0;
 		double sxSum = 0.0, sySum = 0.0, sDepthSum = 0.0;
 		int cnt = 0;
 		for (double[] p : screenBox) {
 			if (Double.isNaN(p[0])) {
 				continue;
 			}
+			total++;
 			sxSum += p[0];
 			sySum += p[1];
 			sDepthSum += p[2];
 			cnt++;
+			if (s1mtr$screenPointOccluded(p[0], p[1], p[2], sw, sh)) {
+				occluded++;
+			}
 		}
 		if (cnt == 0) {
 			return 0.0f;
 		}
-		final float centerDepth = (float) (sDepthSum / cnt);
-		// screenBox 坐标是缩放窗口坐标系（左上角原点）；深度缓冲是 bufWidth×bufHeight（左下角原点）
-		final MinecraftClient client = MinecraftClient.getInstance();
-		final double sw = client == null ? 1 : client.getWindow().getScaledWidth();
-		final double sh = client == null ? 1 : client.getWindow().getScaledHeight();
-		final int px = MathHelper.clamp((int) (sxSum / cnt / sw * bufWidth), 0, bufWidth - 1);
+		// 中心点（角点平均）同样参与：与剔除判定的采样点集合对齐
+		total++;
+		if (s1mtr$screenPointOccluded(sxSum / cnt, sySum / cnt, sDepthSum / cnt, sw, sh)) {
+			occluded++;
+		}
+		return (float) occluded / (float) Math.max(total, 1);
+	}
+
+	/** 单个屏幕采样点是否被更近的地形挡住（与判定完全相同的阈值口径）。 */
+	private boolean s1mtr$screenPointOccluded(double screenX, double screenY, double windowDepth,
+											  double sw, double sh) {
+		final int px = MathHelper.clamp((int) (screenX / sw * bufWidth), 0, bufWidth - 1);
 		// 屏幕 Y 向下、缓冲行 Y 向上 → 翻转
-		final int py = MathHelper.clamp((int) ((1.0 - sySum / cnt / sh) * bufHeight), 0, bufHeight - 1);
+		final int py = MathHelper.clamp((int) ((1.0 - screenY / sh) * bufHeight), 0, bufHeight - 1);
 		final float terrain = depthBuffer.get(py * bufWidth + px);
 		if (terrain >= 1.0f) {
-			return 0.0f; // 天空 → 完全可见
+			return false; // 天空 → 可见
 		}
-		final float eps = DEPTH_EPS_BASE + DEPTH_EPS_REL * centerDepth;
-		if (terrain < centerDepth - eps) {
-			return 1.0f; // 地形比车厢近 → 完全遮挡
-		}
-		// 过渡：深度差越小越接近可见
-		final float delta = Math.abs(terrain - centerDepth);
-		return MathHelper.clamp(1.0f - delta / Math.max(eps * 20.0f, 1.0e-4f), 0.0f, 1.0f);
+		final float wd = (float) windowDepth;
+		return terrain < wd - (DEPTH_EPS_BASE + DEPTH_EPS_REL * wd);
 	}
 
 	/** 世界坐标包围盒 → 遮挡度（0=完全可见，1=完全遮住），供 3D 线框着色。 */
 	public float s1mtr$boxOcclusionWorld(double[][] corners) {
-		return s1mtr$boxOcclusion(s1mtr$projectBoxToScreen(corners));
+		final double[][] screen = s1mtr$projectBoxToScreen(corners);
+		final float base = s1mtr$boxOcclusion(screen);
+		if (corners == null || corners.length == 0) {
+			return base;
+		}
+		// 与剔除判定完全同口径：用真实几何盒做一次屏幕体积核对，让 occ 与"是否剔除"一一对应。
+		double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+		double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+		for (double[] c : corners) {
+			if (c == null || c.length < 3) {
+				continue;
+			}
+			if (c[0] < minX) minX = c[0];
+			if (c[1] < minY) minY = c[1];
+			if (c[2] < minZ) minZ = c[2];
+			if (c[0] > maxX) maxX = c[0];
+			if (c[1] > maxY) maxY = c[1];
+			if (c[2] > maxZ) maxZ = c[2];
+		}
+		if (minX > maxX) {
+			return base;
+		}
+		final Vec3d eye = s1mtr$getWireEye();
+		if (eye == null) {
+			return base;
+		}
+		final Boolean volumeVisible = s1mtr$testWorldBoxVisible(MinecraftClient.getInstance(), eye,
+				minX, minY, minZ, maxX, maxY, maxZ);
+		if (volumeVisible == null) {
+			return base;
+		}
+		// 真实几何在屏幕上一个可见像素都没有 → 与判定一致，就是完全遮挡
+		if (!volumeVisible) {
+			return 1.0f;
+		}
+		// 有露出：不算完全遮挡（保留一个小于 1 的比例，颜色仍能看出"部分被挡"）
+		return Math.min(base, 8.0f / 9.0f);
 	}
 
 	/**
@@ -1299,6 +1571,11 @@ public final class DepthCullingService {
 	public double s1mtr$wireCamX() { return camX; }
 	public double s1mtr$wireCamY() { return camY; }
 	public double s1mtr$wireCamZ() { return camZ; }
+
+	/** 线框投影实际使用的视点坐标（show 模式为目标玩家眼位，否则为本地相机），避免每次调用分配 Vec3d。 */
+	public double s1mtr$wireEyeX() { return wireCamX; }
+	public double s1mtr$wireEyeY() { return wireCamY; }
+	public double s1mtr$wireEyeZ() { return wireCamZ; }
 
 	/**
 	 * 世界方向 → 屏幕方向（左上原点，y 向下），已归一化。
@@ -1358,6 +1635,44 @@ public final class DepthCullingService {
 			out[5] = r.z;
 		}
 		return true;
+	}
+
+	/**
+	 * 视空间坐标（已由渲染矩阵变换为相机相对坐标）直接还原为世界坐标，不再套矩阵。
+	 * 供顶点级几何捕获使用：{@code VertexConsumer.vertex(x,y,z)} 收到的坐标已包含相机旋转，
+	 * 只需用 {@code R_cam^-1} 抵消旋转再加 cameraPos。
+	 *
+	 * @return false 表示本帧相机矩阵尚未捕获
+	 */
+	public boolean s1mtr$viewToWorld(double vx, double vy, double vz, double[] out) {
+		if (!frameReady || out == null) {
+			return false;
+		}
+		final Vector4f r = scratchCapture;
+		r.set((float) vx, (float) vy, (float) vz, 0.0f);
+		viewRotationInverse.transform(r);
+		out[0] = camX + r.x;
+		out[1] = camY + r.y;
+		out[2] = camZ + r.z;
+		return true;
+	}
+
+	/** 本帧相机/投影矩阵是否已捕获。 */
+	public boolean s1mtr$isFrameReady() {
+		return frameReady;
+	}
+
+	/** 本帧主相机世界坐标。 */
+	public double s1mtr$camX() {
+		return camX;
+	}
+
+	public double s1mtr$camY() {
+		return camY;
+	}
+
+	public double s1mtr$camZ() {
+		return camZ;
 	}
 
 	public double[] s1mtr$projectPointToScreen(double wx, double wy, double wz) {
