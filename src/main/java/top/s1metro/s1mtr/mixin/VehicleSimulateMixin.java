@@ -27,19 +27,22 @@ import java.lang.reflect.Method;
  *       时刻表、晚点判定、JCM 倒数器等原版/附属机制看到的停站时间与发车时间保持原样；</li>
  *   <li>不再把关门延迟累加到 {@code sidingDepartureTime}，也不再把延迟登记为“人为损耗”；</li>
  *   <li>开门：压制 MTR 自带的开门调用直到 elapsedDwellTime ≥ 开门延迟，并在其窗口外补调用；</li>
- *   <li>关门：在 发车时刻 - 关门延迟 处主动关门；在到原定发车时刻前压制 {@code startUp}，
- *       避免 MTR 关门冷却（4.2s）结束后提前发车；到点后再调用原版 {@code startUp} 正常发车。</li>
+ *   <li>关门：开始关门时刻 = 发车时刻 - 关门延迟 - 关门动画时长（{@link Vehicle#DOOR_MOVE_TIME}）；
+ *       在到原定发车时刻前压制 {@code startUp}，避免 MTR 关门冷却结束后提前发车；
+ *       到点后再调用原版 {@code startUp} 正常发车。</li>
  * </ul>
- * MTR 关门动画/冷却固定 4.2s，因此关门动作最早在发车前 4.2s 发生（关门延迟 &lt; 4.2s 时按 4.2s 处理），
- * 保证不会因关门冷却把发车时刻向后推。
+ * MTR 关门动画 {@code Vehicle.DOOR_MOVE_TIME = 3200ms}，关门冷却 {@code DOOR_MOVE_TIME + DOOR_DELAY(1000ms) = 4200ms}；
+ * 开始关门时刻不晚于「发车时刻 - 4200ms」，保证关门冷却在发车前结束、发车时刻不被后推。
  */
 @Mixin(Vehicle.class)
 public abstract class VehicleSimulateMixin {
 
-	/** MTR 关门冷却/动画时长（doorCooldown 初值，与 Vehicle 内部常量一致）。 */
-	private static final long DOOR_CLOSE_COOLDOWN_MS = 4200L;
 	/** MTR 自带的最早开门时刻（elapsedDwellTime ≥ 1000 才开门）。 */
 	private static final long DEFAULT_OPEN_DELAY_MS = 1000L;
+	/** MTR 关门冷却中动画结束后的静置时长（Vehicle.DOOR_DELAY，原版为 private 常量 1000ms）。 */
+	private static final long DOOR_DELAY_MS = 1000L;
+	/** MTR 关门冷却总时长 = 关门动画时长 + 关门后静置时长（Vehicle 内部 doorCooldown 初值 4200ms）。 */
+	private static final long DOOR_CLOSE_COOLDOWN_MS = Vehicle.DOOR_MOVE_TIME + DOOR_DELAY_MS;
 
 	private static volatile Method s1mtr$openDoorsMethod;
 	private static volatile Method s1mtr$closeDoorsMethod;
@@ -201,12 +204,18 @@ public abstract class VehicleSimulateMixin {
 	}
 
 	/**
-	 * 关门时刻：配置了关门延迟则为「发车时刻 - max(关门延迟, 4.2s)」；
-	 * 未配置时沿用 MTR 自带阈值 max(dwell/2, dwell-4200)。
+	 * 关门时刻：
+	 * <ul>
+	 *   <li>配置了关门延迟：关门延迟指“门完全关闭后到发车前的静置时间”，关门动画本身还需要
+	 *       {@link Vehicle#DOOR_MOVE_TIME}，所以开始关门时刻 = 发车时刻 - 关门延迟 - 关门动画时长；
+	 *       同时不晚于「发车时刻 - 关门冷却总时长(4.2s)」，保证冷却在发车前结束、发车不延后。</li>
+	 *   <li>未配置：沿用 MTR 自带阈值 max(dwell/2, dwell - 4200)。</li>
+	 * </ul>
 	 */
 	private static long s1mtr$closeTime(long dwell, long closeDelay) {
 		if (closeDelay > 0) {
-			return dwell - Math.max(closeDelay, DOOR_CLOSE_COOLDOWN_MS);
+			final long custom = dwell - closeDelay - Vehicle.DOOR_MOVE_TIME;
+			return Math.min(custom, dwell - DOOR_CLOSE_COOLDOWN_MS);
 		}
 		return Math.max(dwell / 2, dwell - DOOR_CLOSE_COOLDOWN_MS);
 	}
