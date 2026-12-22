@@ -120,6 +120,8 @@ public abstract class VehicleSimulateMixin {
 		}
 		final long dwell = s1mtr$getCurrentDwellTime(vehicle);
 		if (dwell <= 0) {
+			// 取不到停站时长时 fail-open，保持原版开门行为
+			originalOp.call(instance);
 			return;
 		}
 		final long elapsed = s1mtr$getElapsedDwellTime(vehicle);
@@ -278,7 +280,7 @@ public abstract class VehicleSimulateMixin {
 	}
 
 	/**
-	 * 当前所在 PathData（与原版 simulateStopped 一致：railProgress 落在 [startDistance, endDistance]）。
+	 * 当前所在 PathData（与原版 simulateStopped 一致：停站时 railProgress == 当前 PathData.startDistance）。
 	 */
 	private static PathData s1mtr$getCurrentPathData(Vehicle vehicle) {
 		try {
@@ -290,15 +292,9 @@ public abstract class VehicleSimulateMixin {
 			if (!(pathObj instanceof ObjectImmutableList<?> path)) {
 				return null;
 			}
-			final double railProgress = s1mtr$railProgressField.getDouble(vehicle);
-			for (int i = 0; i < path.size(); i++) {
-				final Object obj = path.get(i);
-				if (obj instanceof PathData pathData
-						&& railProgress >= pathData.getStartDistance()
-						&& railProgress <= pathData.getEndDistance()) {
-					return pathData;
-				}
-			}
+			final int index = s1mtr$findCurrentPathIndex(path, s1mtr$railProgressField.getDouble(vehicle));
+			final Object obj = index < 0 ? null : path.get(index);
+			return obj instanceof PathData pathData ? pathData : null;
 		} catch (Exception ignored) {
 		}
 		return null;
@@ -317,22 +313,38 @@ public abstract class VehicleSimulateMixin {
 			if (!(pathObj instanceof ObjectImmutableList<?> path)) {
 				return 0;
 			}
-			final double railProgress = s1mtr$railProgressField.getDouble(vehicle);
-			for (int i = 0; i < path.size(); i++) {
-				final Object obj = path.get(i);
-				if (obj instanceof PathData pathData
-						&& railProgress >= pathData.getStartDistance()
-						&& railProgress <= pathData.getEndDistance()) {
-					if (i - 1 < 0) {
-						return 0;
-					}
-					final Object prev = path.get(i - 1);
-					return prev instanceof PathData prevData ? prevData.getDwellTime() : 0;
-				}
+			final int index = s1mtr$findCurrentPathIndex(path, s1mtr$railProgressField.getDouble(vehicle));
+			if (index <= 0) {
+				return 0;
 			}
+			final Object prev = path.get(index - 1);
+			return prev instanceof PathData prevData ? prevData.getDwellTime() : 0;
 		} catch (Exception ignored) {
 		}
 		return 0;
+	}
+
+	/**
+	 * 查找当前 PathData 下标。停站时 railProgress 恰好等于当前段 startDistance，也等于上一段 endDistance，
+	 * 因此优先匹配 [startDistance, endDistance)（取当前段），找不到再退回闭区间。
+	 */
+	private static int s1mtr$findCurrentPathIndex(ObjectImmutableList<?> path, double railProgress) {
+		int fallback = -1;
+		for (int i = 0; i < path.size(); i++) {
+			final Object obj = path.get(i);
+			if (!(obj instanceof PathData pathData)) {
+				continue;
+			}
+			final double start = pathData.getStartDistance();
+			final double end = pathData.getEndDistance();
+			if (railProgress >= start && railProgress < end) {
+				return i;
+			}
+			if (railProgress >= start && railProgress <= end) {
+				fallback = i;
+			}
+		}
+		return fallback;
 	}
 
 	private static long s1mtr$getElapsedDwellTime(Vehicle vehicle) {
