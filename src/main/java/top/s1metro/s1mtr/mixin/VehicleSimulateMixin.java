@@ -275,14 +275,6 @@ public abstract class VehicleSimulateMixin {
 	}
 
 	private static Rail s1mtr$getCurrentRail(Vehicle vehicle) {
-		final PathData pathData = s1mtr$getCurrentPathData(vehicle);
-		return pathData == null ? null : pathData.getRail();
-	}
-
-	/**
-	 * 当前所在 PathData（与原版 simulateStopped 一致：停站时 railProgress == 当前 PathData.startDistance）。
-	 */
-	private static PathData s1mtr$getCurrentPathData(Vehicle vehicle) {
 		try {
 			final VehicleExtraData data = s1mtr$getExtraData(vehicle);
 			if (data == null || s1mtr$immutablePathField == null || s1mtr$railProgressField == null) {
@@ -293,8 +285,20 @@ public abstract class VehicleSimulateMixin {
 				return null;
 			}
 			final int index = s1mtr$findCurrentPathIndex(path, s1mtr$railProgressField.getDouble(vehicle));
-			final Object obj = index < 0 ? null : path.get(index);
-			return obj instanceof PathData pathData ? pathData : null;
+			if (index < 0) {
+				return null;
+			}
+			// 停站时所在站台属于“到达段”（上一段 PathData，与原版取 dwellTime 一致）；
+			// 当前段的 rail 是出站后的下一段轨道，通常不是站台轨道，会导致读不到站台延迟配置。
+			final Object stopObj = index > 0 ? path.get(index - 1) : path.get(index);
+			if (stopObj instanceof PathData stopPathData) {
+				final Rail rail = stopPathData.getRail();
+				if (rail != null) {
+					return rail;
+				}
+			}
+			final Object curObj = path.get(index);
+			return curObj instanceof PathData curPathData ? curPathData.getRail() : null;
 		} catch (Exception ignored) {
 		}
 		return null;
@@ -326,9 +330,16 @@ public abstract class VehicleSimulateMixin {
 
 	/**
 	 * 查找当前 PathData 下标。停站时 railProgress 恰好等于当前段 startDistance，也等于上一段 endDistance，
-	 * 因此优先匹配 [startDistance, endDistance)（取当前段），找不到再退回闭区间。
+	 * 因此优先匹配 startDistance（取当前段），再按 [startDistance, endDistance) 匹配，最后退回闭区间。
 	 */
 	private static int s1mtr$findCurrentPathIndex(ObjectImmutableList<?> path, double railProgress) {
+		for (int i = 0; i < path.size(); i++) {
+			final Object obj = path.get(i);
+			if (obj instanceof PathData pathData
+					&& Math.abs(railProgress - pathData.getStartDistance()) <= 1.0e-9) {
+				return i;
+			}
+		}
 		int fallback = -1;
 		for (int i = 0; i < path.size(); i++) {
 			final Object obj = path.get(i);
