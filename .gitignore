@@ -53,3 +53,14 @@ compile*.log
 HANDOVER.md
 .workbuddy/
 
+
+# 本地资源/调试产物(不入库)
+
+.zcode/
+logs/
+crop_*.png
+
+# 模组安装备份 / 待安装暂存(不入库)
+
+_mods_backup_smile/
+.pending/
