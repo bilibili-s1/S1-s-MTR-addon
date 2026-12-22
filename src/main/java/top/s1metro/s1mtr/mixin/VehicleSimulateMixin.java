@@ -16,44 +16,122 @@ import top.s1metro.s1mtr.client.RailSpeedHelper;
 import top.s1metro.s1mtr.service.VehicleDelayTracker;
 
 import java.lang.reflect.Field;
-import java.util.concurrent.ConcurrentHashMap;
+import java.lang.reflect.Method;
 
+/**
+ * 站台延迟开关门：不改变列车到达/出发时刻与停站总时长，只在原停站时长内调整开门/关门时刻。
+ * <p>
+ * 以 40s 停站、开门延迟 5s、关门延迟 5s 为例：到站 t=0，开门 t=5，关门 t=35，t=40 准点发车。
+ * <ul>
+ *   <li>不再延长 {@code PathData.dwellTime}（原 {@code PathDataMixin} 已移除），
+ *       时刻表、晚点判定、JCM 倒数器等原版/附属机制看到的停站时间与发车时间保持原样；</li>
+ *   <li>不再把关门延迟累加到 {@code sidingDepartureTime}，也不再把延迟登记为“人为损耗”；</li>
+ *   <li>开门：压制 MTR 自带的开门调用直到 elapsedDwellTime ≥ 开门延迟，并在其窗口外补调用；</li>
+ *   <li>关门：在 发车时刻 - 关门延迟 处主动关门；在到原定发车时刻前压制 {@code startUp}，
+ *       避免 MTR 关门冷却（4.2s）结束后提前发车；到点后再调用原版 {@code startUp} 正常发车。</li>
+ * </ul>
+ * MTR 关门动画/冷却固定 4.2s，因此关门动作最早在发车前 4.2s 发生（关门延迟 &lt; 4.2s 时按 4.2s 处理），
+ * 保证不会因关门冷却把发车时刻向后推。
+ */
 @Mixin(Vehicle.class)
 public abstract class VehicleSimulateMixin {
 
-	private static volatile long s1mtr$currentSimDeltaMs = 0;
-	private static final ConcurrentHashMap<Long, Long> DOOR_DELAY_ELAPSED_MS = new ConcurrentHashMap<>();
-	private static final ConcurrentHashMap<Long, Boolean> DOOR_HAS_BEEN_CLOSING = new ConcurrentHashMap<>();
+	/** MTR 关门冷却/动画时长（doorCooldown 初值，与 Vehicle 内部常量一致）。 */
+	private static final long DOOR_CLOSE_COOLDOWN_MS = 4200L;
+	/** MTR 自带的最早开门时刻（elapsedDwellTime ≥ 1000 才开门）。 */
+	private static final long DEFAULT_OPEN_DELAY_MS = 1000L;
 
+	private static volatile Method s1mtr$openDoorsMethod;
+	private static volatile Method s1mtr$closeDoorsMethod;
+	private static volatile Field s1mtr$vehicleExtraDataField;
+	private static volatile Field s1mtr$immutablePathField;
+	private static volatile Field s1mtr$railProgressField;
+	private static volatile Field s1mtr$elapsedDwellTimeField;
+	private static volatile Field s1mtr$atoOverrideField;
+	private static volatile Field s1mtr$manualCooldownField;
+	private static volatile Field s1mtr$deviationField;
+	private static volatile boolean s1mtr$fieldsResolved;
+
+	/**
+	 * 每 tick 在 simulateStopped 开头（与原版检查 elapsedDwellTime 的时机一致）按延迟窗口
+	 * 主动开关门：窗口 [openTime, closeTime) 内保持门开，到 closeTime 后关门。
+	 */
 	@Inject(method = "simulateStopped", at = @At("HEAD"))
-	private void s1mtr$captureSimDelta(long delta, ObjectArrayList<?> list, int index, CallbackInfo ci) {
-		s1mtr$currentSimDeltaMs = delta;
+	private void s1mtr$applyDoorTiming(long delta, ObjectArrayList<?> list, int index, CallbackInfo ci) {
+		final Vehicle vehicle = (Vehicle) (Object) this;
+		s1mtr$resolve();
+		if (s1mtr$isManual(vehicle)) {
+			return;
+		}
+		final Rail rail = s1mtr$getCurrentRail(vehicle);
+		if (rail == null || !RailSpeedHelper.isPlatform(rail)) {
+			return;
+		}
+		final long openDelay = RailSpeedHelper.getDoorOpenDelay(rail);
+		final long closeDelay = RailSpeedHelper.getDoorCloseDelay(rail);
+		if (openDelay <= 0 && closeDelay <= 0) {
+			return;
+		}
+		final long dwell = s1mtr$getCurrentDwellTime(vehicle);
+		if (dwell <= 0) {
+			return;
+		}
+		final long elapsed = s1mtr$getElapsedDwellTime(vehicle);
+		final long openTime = s1mtr$openTime(openDelay);
+		final long closeTime = s1mtr$closeTime(dwell, closeDelay);
+		final VehicleExtraData data = s1mtr$getExtraData(vehicle);
+		if (data == null) {
+			return;
+		}
+		if (elapsed >= openTime && elapsed < closeTime) {
+			// 窗口内保持开门（覆盖 MTR 自带 openDoors 窗口之外的情况，如开门延迟大于原版阈值）
+			s1mtr$invokeDoor(data, true);
+		} else if (closeDelay > 0 && elapsed >= closeTime && elapsed < dwell) {
+			// 主动提前关门（关闭后 MTR 的 doorCooldown 开始倒计时，发车前冷却归零）
+			s1mtr$invokeDoor(data, false);
+		}
 	}
 
+	/**
+	 * 压制 MTR 自带的 openDoors：只在 [openTime, closeTime) 窗口内放行。
+	 */
 	@WrapOperation(
 			method = "simulateStopped",
 			at = @At(value = "INVOKE",
 					target = "Lorg/mtr/core/data/VehicleExtraData;openDoors()V")
 	)
 	private void s1mtr$wrapOpenDoors(VehicleExtraData instance, Operation<Void> originalOp) {
-		Vehicle vehicle = (Vehicle) (Object) this;
-		Rail rail = getCurrentRail(vehicle);
-
-		long doorOpenDelay = 0;
-		if (rail != null && RailSpeedHelper.isPlatform(rail)) {
-			doorOpenDelay = RailSpeedHelper.getDoorOpenDelay(rail);
+		final Vehicle vehicle = (Vehicle) (Object) this;
+		s1mtr$resolve();
+		if (s1mtr$isManual(vehicle)) {
+			originalOp.call(instance);
+			return;
 		}
-
-		if (doorOpenDelay > 0) {
-			long elapsedDwellTime = getElapsedDwellTime(vehicle);
-			if (elapsedDwellTime >= doorOpenDelay) {
-				originalOp.call(instance);
-			}
-		} else {
+		final Rail rail = s1mtr$getCurrentRail(vehicle);
+		if (rail == null || !RailSpeedHelper.isPlatform(rail)) {
+			originalOp.call(instance);
+			return;
+		}
+		final long openDelay = RailSpeedHelper.getDoorOpenDelay(rail);
+		final long closeDelay = RailSpeedHelper.getDoorCloseDelay(rail);
+		if (openDelay <= 0 && closeDelay <= 0) {
+			originalOp.call(instance);
+			return;
+		}
+		final long dwell = s1mtr$getCurrentDwellTime(vehicle);
+		if (dwell <= 0) {
+			return;
+		}
+		final long elapsed = s1mtr$getElapsedDwellTime(vehicle);
+		if (elapsed >= s1mtr$openTime(openDelay) && elapsed < s1mtr$closeTime(dwell, closeDelay)) {
 			originalOp.call(instance);
 		}
 	}
 
+	/**
+	 * 发车控制：有“关门延迟”时，在到原定发车时刻（elapsedDwellTime ≥ dwellTime）前压制 startUp，
+	 * 防止 MTR 在关门冷却结束后提前发车；到点后按原参数正常发车（不再改写 sidingDepartureTime）。
+	 */
 	@WrapOperation(
 			method = "simulateStopped",
 			at = @At(value = "INVOKE",
@@ -61,70 +139,35 @@ public abstract class VehicleSimulateMixin {
 	)
 	private void s1mtr$wrapStartUp(Vehicle instance, long departureIndex, long sidingDepartureTime,
 								   Operation<Void> originalOp) {
-		Vehicle vehicle = (Vehicle) (Object) this;
-		Rail rail = getCurrentRail(vehicle);
-
-		// 列车开始新一轮运行时清空上一轮累计的人为损耗
+		final Vehicle vehicle = (Vehicle) (Object) this;
+		// 列车开始新一轮运行时清空上一轮累计的人为损耗（侧线限速）
 		VehicleDelayTracker.checkRun(vehicle, departureIndex, sidingDepartureTime);
-
-		long doorCloseDelay = 0;
-		if (rail != null && RailSpeedHelper.isPlatform(rail)) {
-			doorCloseDelay = RailSpeedHelper.getDoorCloseDelay(rail);
-		}
-
-		if (doorCloseDelay <= 0) {
-			DOOR_DELAY_ELAPSED_MS.remove(System.identityHashCode(vehicle));
-			DOOR_HAS_BEEN_CLOSING.remove(System.identityHashCode(vehicle));
+		s1mtr$resolve();
+		if (s1mtr$isManual(vehicle)) {
 			originalOp.call(instance, departureIndex, sidingDepartureTime);
 			return;
 		}
-
-		long doorCooldown = getDoorCooldown(vehicle);
-		long vehicleId = System.identityHashCode(vehicle);
-
-		// 阶段1：门正在关闭（doorCooldown > 0），允许 startUp 调用让 MTR 处理关门动画
-		if (doorCooldown > 0) {
-			DOOR_HAS_BEEN_CLOSING.put(vehicleId, true);
+		final Rail rail = s1mtr$getCurrentRail(vehicle);
+		final long closeDelay = (rail != null && RailSpeedHelper.isPlatform(rail))
+				? RailSpeedHelper.getDoorCloseDelay(rail) : 0;
+		if (closeDelay <= 0) {
 			originalOp.call(instance, departureIndex, sidingDepartureTime);
 			return;
 		}
-
-		// 阶段2：首次调用 startUp（门还开着，doorCooldown==0），触发关门
-		if (!DOOR_HAS_BEEN_CLOSING.getOrDefault(vehicleId, false)) {
-			DOOR_HAS_BEEN_CLOSING.put(vehicleId, true);
+		final long dwell = s1mtr$getCurrentDwellTime(vehicle);
+		if (dwell <= 0) {
 			originalOp.call(instance, departureIndex, sidingDepartureTime);
 			return;
 		}
-
-		// 阶段3：门已关闭（doorCooldown==0 且已关过门），用模拟时间累加延迟发车
-		long elapsed = DOOR_DELAY_ELAPSED_MS.getOrDefault(vehicleId, 0L);
-		elapsed += s1mtr$currentSimDeltaMs;
-		DOOR_DELAY_ELAPSED_MS.put(vehicleId, elapsed);
-
-		// 记录这段人为延迟：MTR 会把"实际用时超出计划用时"当成晚点并触发追点加速，
-		// 这里把延迟登记下来，在计算晚点时扣除，使延迟不被计入晚点。
-		VehicleDelayTracker.add(vehicle, s1mtr$currentSimDeltaMs);
-
-		if (elapsed >= doorCloseDelay) {
-			DOOR_DELAY_ELAPSED_MS.remove(vehicleId);
-			DOOR_HAS_BEEN_CLOSING.remove(vehicleId);
-			// 把累计的关门延迟加进 sidingDepartureTime 参数，使 MTR 最终写入的发车基准
-			// 等于「真实发车时刻」，时刻表/倒数器不会认为列车提前。
-			originalOp.call(instance, departureIndex, sidingDepartureTime + elapsed);
+		if (s1mtr$getElapsedDwellTime(vehicle) < dwell) {
+			// 尚未到原定发车时刻：不发车（门已按 closeTime 提前关闭，等待到点）
+			return;
 		}
-		// 否则继续等待，不调用 startUp
-	}
-
-	@Inject(method = "simulateMoving", at = @At("HEAD"))
-	private void s1mtr$clearDelayOnMove(CallbackInfo ci) {
-		Vehicle vehicle = (Vehicle) (Object) this;
-		long vehicleId = System.identityHashCode(vehicle);
-		DOOR_DELAY_ELAPSED_MS.remove(vehicleId);
-		DOOR_HAS_BEEN_CLOSING.remove(vehicleId);
+		originalOp.call(instance, departureIndex, sidingDepartureTime);
 	}
 
 	/**
-	 * 把模组人为引入的延迟(发车延迟、侧线限速)从 MTR 的「追点判定」中剔除。
+	 * 把模组人为引入的延迟(侧线限速)从 MTR 的「追点判定」中剔除。
 	 * <p>
 	 * 关键点：<b>绝不能改 {@code getTimeAlongRoute}</b>。它除了给 {@code updateDeviation}
 	 * 算晚点用，还在 {@code simulate} 里被写入 {@code departureIndex -> timeAlongRoute} 映射，
@@ -142,43 +185,118 @@ public abstract class VehicleSimulateMixin {
 			return;
 		}
 		try {
-			final Field field = findField(Vehicle.class, "deviation");
-			if (field != null) {
-				field.setAccessible(true);
-				field.setLong(this, field.getLong(this) - artificial);
+			s1mtr$resolve();
+			if (s1mtr$deviationField != null) {
+				s1mtr$deviationField.setLong(this, s1mtr$deviationField.getLong(this) - artificial);
 			}
 		} catch (Exception ignored) {
 		}
 	}
 
-	private Rail getCurrentRail(Vehicle vehicle) {
-		try {
-			Field vehicleExtraDataField = Vehicle.class.getDeclaredField("vehicleExtraData");
-			vehicleExtraDataField.setAccessible(true);
-			VehicleExtraData vehicleExtraData = (VehicleExtraData) vehicleExtraDataField.get(vehicle);
+	/** 开门时刻：配置了延迟用配置值，否则沿用 MTR 自带的 1s。 */
+	private static long s1mtr$openTime(long openDelay) {
+		return openDelay > 0 ? openDelay : DEFAULT_OPEN_DELAY_MS;
+	}
 
-			Field pathField = VehicleExtraData.class.getDeclaredField("immutablePath");
-			pathField.setAccessible(true);
-			Object pathObj = pathField.get(vehicleExtraData);
-			if (pathObj instanceof ObjectImmutableList) {
-				ObjectImmutableList<?> path = (ObjectImmutableList<?>) pathObj;
+	/**
+	 * 关门时刻：配置了关门延迟则为「发车时刻 - max(关门延迟, 4.2s)」；
+	 * 未配置时沿用 MTR 自带阈值 max(dwell/2, dwell-4200)。
+	 */
+	private static long s1mtr$closeTime(long dwell, long closeDelay) {
+		if (closeDelay > 0) {
+			return dwell - Math.max(closeDelay, DOOR_CLOSE_COOLDOWN_MS);
+		}
+		return Math.max(dwell / 2, dwell - DOOR_CLOSE_COOLDOWN_MS);
+	}
 
-				Field railProgressField = findField(Vehicle.class, "railProgress");
-				if (railProgressField != null) {
-					railProgressField.setAccessible(true);
-					double railProgress = railProgressField.getDouble(vehicle);
-
-					for (int i = 0; i < path.size(); i++) {
-						Object obj = path.get(i);
-						if (obj instanceof PathData) {
-							PathData pathData = (PathData) obj;
-							double startDistance = pathData.getStartDistance();
-							double endDistance = pathData.getEndDistance();
-							if (railProgress >= startDistance && railProgress <= endDistance) {
-								return pathData.getRail();
-							}
-						}
+	private static void s1mtr$resolve() {
+		if (s1mtr$fieldsResolved) {
+			return;
+		}
+		synchronized (VehicleSimulateMixin.class) {
+			if (s1mtr$fieldsResolved) {
+				return;
+			}
+			try {
+				s1mtr$vehicleExtraDataField = s1mtr$findField(Vehicle.class, "vehicleExtraData");
+				s1mtr$railProgressField = s1mtr$findField(Vehicle.class, "railProgress");
+				s1mtr$elapsedDwellTimeField = s1mtr$findField(Vehicle.class, "elapsedDwellTime");
+				s1mtr$atoOverrideField = s1mtr$findField(Vehicle.class, "atoOverride");
+				s1mtr$manualCooldownField = s1mtr$findField(Vehicle.class, "manualCooldown");
+				s1mtr$deviationField = s1mtr$findField(Vehicle.class, "deviation");
+				s1mtr$immutablePathField = s1mtr$findField(VehicleExtraData.class, "immutablePath");
+				for (Field f : new Field[]{s1mtr$vehicleExtraDataField, s1mtr$railProgressField, s1mtr$elapsedDwellTimeField,
+						s1mtr$atoOverrideField, s1mtr$manualCooldownField, s1mtr$deviationField, s1mtr$immutablePathField}) {
+					if (f != null) {
+						f.setAccessible(true);
 					}
+				}
+				s1mtr$openDoorsMethod = VehicleExtraData.class.getDeclaredMethod("openDoors");
+				s1mtr$openDoorsMethod.setAccessible(true);
+				s1mtr$closeDoorsMethod = VehicleExtraData.class.getDeclaredMethod("closeDoors");
+				s1mtr$closeDoorsMethod.setAccessible(true);
+			} catch (Exception ignored) {
+			}
+			s1mtr$fieldsResolved = true;
+		}
+	}
+
+	private static void s1mtr$invokeDoor(VehicleExtraData data, boolean open) {
+		try {
+			final Method m = open ? s1mtr$openDoorsMethod : s1mtr$closeDoorsMethod;
+			if (m != null) {
+				m.invoke(data);
+			}
+		} catch (Exception ignored) {
+		}
+	}
+
+	private static boolean s1mtr$isManual(Vehicle vehicle) {
+		try {
+			if (s1mtr$atoOverrideField != null && s1mtr$atoOverrideField.getBoolean(vehicle)) {
+				return false;
+			}
+			return s1mtr$manualCooldownField != null && s1mtr$manualCooldownField.getLong(vehicle) > 0;
+		} catch (Exception ignored) {
+			return false;
+		}
+	}
+
+	private static VehicleExtraData s1mtr$getExtraData(Vehicle vehicle) {
+		try {
+			if (s1mtr$vehicleExtraDataField != null) {
+				return (VehicleExtraData) s1mtr$vehicleExtraDataField.get(vehicle);
+			}
+		} catch (Exception ignored) {
+		}
+		return null;
+	}
+
+	private static Rail s1mtr$getCurrentRail(Vehicle vehicle) {
+		final PathData pathData = s1mtr$getCurrentPathData(vehicle);
+		return pathData == null ? null : pathData.getRail();
+	}
+
+	/**
+	 * 当前所在 PathData（与原版 simulateStopped 一致：railProgress 落在 [startDistance, endDistance]）。
+	 */
+	private static PathData s1mtr$getCurrentPathData(Vehicle vehicle) {
+		try {
+			final VehicleExtraData data = s1mtr$getExtraData(vehicle);
+			if (data == null || s1mtr$immutablePathField == null || s1mtr$railProgressField == null) {
+				return null;
+			}
+			final Object pathObj = s1mtr$immutablePathField.get(data);
+			if (!(pathObj instanceof ObjectImmutableList<?> path)) {
+				return null;
+			}
+			final double railProgress = s1mtr$railProgressField.getDouble(vehicle);
+			for (int i = 0; i < path.size(); i++) {
+				final Object obj = path.get(i);
+				if (obj instanceof PathData pathData
+						&& railProgress >= pathData.getStartDistance()
+						&& railProgress <= pathData.getEndDistance()) {
+					return pathData;
 				}
 			}
 		} catch (Exception ignored) {
@@ -186,29 +304,48 @@ public abstract class VehicleSimulateMixin {
 		return null;
 	}
 
-	private long getElapsedDwellTime(Vehicle vehicle) {
+	/**
+	 * 当前停站的停站时长：与原版 simulateStopped 取值一致，用当前 PathData 前一项的 dwellTime。
+	 */
+	private static long s1mtr$getCurrentDwellTime(Vehicle vehicle) {
 		try {
-			Field field = findField(Vehicle.class, "elapsedDwellTime");
-			if (field != null) {
-				field.setAccessible(true);
-				return field.getLong(vehicle);
+			final VehicleExtraData data = s1mtr$getExtraData(vehicle);
+			if (data == null || s1mtr$immutablePathField == null || s1mtr$railProgressField == null) {
+				return 0;
+			}
+			final Object pathObj = s1mtr$immutablePathField.get(data);
+			if (!(pathObj instanceof ObjectImmutableList<?> path)) {
+				return 0;
+			}
+			final double railProgress = s1mtr$railProgressField.getDouble(vehicle);
+			for (int i = 0; i < path.size(); i++) {
+				final Object obj = path.get(i);
+				if (obj instanceof PathData pathData
+						&& railProgress >= pathData.getStartDistance()
+						&& railProgress <= pathData.getEndDistance()) {
+					if (i - 1 < 0) {
+						return 0;
+					}
+					final Object prev = path.get(i - 1);
+					return prev instanceof PathData prevData ? prevData.getDwellTime() : 0;
+				}
 			}
 		} catch (Exception ignored) {
 		}
 		return 0;
 	}
 
-	private long getDoorCooldown(Vehicle vehicle) {
+	private static long s1mtr$getElapsedDwellTime(Vehicle vehicle) {
 		try {
-			Field field = Vehicle.class.getDeclaredField("doorCooldown");
-			field.setAccessible(true);
-			return field.getLong(vehicle);
+			if (s1mtr$elapsedDwellTimeField != null) {
+				return s1mtr$elapsedDwellTimeField.getLong(vehicle);
+			}
 		} catch (Exception ignored) {
 		}
 		return 0;
 	}
 
-	private static Field findField(Class<?> startClass, String fieldName) {
+	private static Field s1mtr$findField(Class<?> startClass, String fieldName) {
 		Class<?> clazz = startClass;
 		while (clazz != null) {
 			try {
